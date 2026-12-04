@@ -29,7 +29,10 @@ type TRequest = AnthropicWire_API_Message_Create.Request;
  * body against its own schema and 400s on api.anthropic.com-only fields, so the adapter has to know
  * where the request is going. Keep every target-conditional field in the one block at the bottom.
  */
-export type AixAnthropicTarget = 'anthropic' | 'bedrock';
+export type AixAnthropicTarget =
+  | 'anthropic'
+  | 'bedrock'
+  | 'deepseek'; // [DeepSeek Messages] no branch of its own: prepared and rewritten around this adapter, in deepseek.messageCreate.ts
 
 
 /**
@@ -212,7 +215,7 @@ export function aixToAnthropicMessageCreate(target: AixAnthropicTarget, model: A
     // top_p: undefined,
   };
 
-  // Top-P instead of temperature (Opus 4.7+: HOTFIX_NoTemperature sets temperature=null; also strip top_p to avoid the 400)
+  // Top-P instead of temperature (Opus 4.7+: LLM_IF_NoTemperature sets temperature=null; also strip top_p to avoid the 400)
   if (model.topP !== undefined && model.temperature !== null) {
     payload.top_p = model.topP;
     delete payload.temperature;

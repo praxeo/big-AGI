@@ -23,7 +23,7 @@ import ZoomOutMapIcon from '@mui/icons-material/ZoomOutMap';
 
 import { copyBlobPromiseToClipboard, copyToClipboard } from '~/common/util/clipboardUtils';
 import { downloadBlob } from '~/common/util/downloadUtils';
-import { isChunkLoadError } from '~/common/util/errorUtils';
+import { importRetry, isChunkLoadError } from '~/common/util/errorUtils';
 import { posthogCaptureException } from '~/common/components/3rdparty/PostHogAnalytics';
 import { prettyTimestampForFilenames } from '~/common/util/timeUtils';
 import { useFullscreenElement } from '~/common/components/useFullscreenElement';
@@ -36,7 +36,7 @@ import { RenderCodeHtmlIFrame } from './code-renderers/RenderCodeHtmlIFrame';
 import { RenderCodeMarkdown } from './code-renderers/RenderCodeMarkdown';
 import { RenderCodeMermaid } from './code-renderers/RenderCodeMermaid';
 import { RenderCodeSyntax } from './code-renderers/RenderCodeSyntax';
-import { heuristicIsBlockPureHTML } from '../danger-html/RenderDangerousHtml';
+import { heuristicIsBlockPureHTML } from '../blocks.textparser';
 import { heuristicIsCodePlantUML, plantUMLCodeCycleTheme, plantUMLCodeToggleDirection, RenderCodePlantUML } from './code-renderers/RenderCodePlantUML';
 import { heuristicIsSVGCode, RenderCodeSVG } from './code-renderers/RenderCodeSVG';
 import { useERCDiffContext } from '../enhanced-code/ERCDiffContext';
@@ -86,19 +86,19 @@ interface RenderCodeBaseProps {
 
 function RenderCode(props: RenderCodeBaseProps) {
   return (
-    <React.Suspense fallback={<RenderCodeLite code={null} sx={props.sx} />}>
+    <React.Suspense fallback={<RenderCodeLite code={props.code} sx={props.sx} />}>
       <_DynamicPrism {...props} />
     </React.Suspense>
   );
 }
 
 /**
- * The code box without the highlighter: empty while it loads (null code), unhighlighted code in its place when it cannot load.
+ * The code box without the highlighter: the plain code while it loads, and in its place when it cannot load.
  * Mimics the structure of RenderCodeImpl, to mitigate race conditions that could cause problematic rendering of code.
  */
-function RenderCodeLite(props: { code: string | null, sx?: SxProps }) {
+function RenderCodeLite(props: { code: string, sx?: SxProps }) {
   return (
-    <Box sx={_styles.renderCodecontainer}>
+    <Box className='agi-blocks-bleed' sx={_styles.renderCodecontainer}>
       <Box component='code' className='language-unknown' sx={{ p: 1.5, display: 'block', overflowX: 'auto', whiteSpace: 'pre', ...props.sx }}>
         <Box component='span' sx={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
           <Box component='span' className='code-container' aria-label='Code block'>
@@ -119,7 +119,7 @@ const _DynamicPrism = React.lazy(async () => {
     (window as { Prism?: { manual?: boolean } }).Prism ??= { manual: true };
 
     // Dynamically import the code highlight functions
-    const { highlightCode, inferCodeLanguage } = await import('~/modules/blocks/code/code-highlight/codePrism');
+    const { highlightCode, inferCodeLanguage } = await importRetry(() => import('~/modules/blocks/code/code-highlight/codePrism'));
 
     return {
       default: (props: RenderCodeBaseProps) => <RenderCodeImpl highlightCode={props.isPartial ? streamingNoHighlight : highlightCode} inferCodeLanguage={props.isPartial ? streamingNoLanguage : inferCodeLanguage} {...props} />, // [praxeo fork] streaming: plain
@@ -660,6 +660,7 @@ function RenderCodeImpl(props: RenderCodeBaseProps & {
   return (
     <Box
       ref={overlayBoundaryRef}
+      className='agi-blocks-bleed'
       // onMouseEnter={handleMouseOverEnter}
       // onMouseLeave={handleMouseOverLeave}
       sx={_styles.renderCodecontainer}

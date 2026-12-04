@@ -44,7 +44,7 @@ import { fastAPIHeuristic, fastAPIModels } from './openai/models/fastapi.models'
 import { fireworksAIHeuristic, fireworksAIModelsToModelDescriptions } from './openai/models/fireworksai.models';
 import { groqModelFilter, groqModelSortFn, groqModelToModelDescription, groqValidateModelDefs_DEV } from './openai/models/groq.models';
 import { llmapiHeuristic, llmapiModelsToModelDescriptions } from './openai/models/llmapi.models';
-import { llmsIsNativeOpenAIHost } from '../shared/llm.isomorphic';
+import { llmsDeepseekWire, llmsIsNativeOpenAIHost } from '../shared/llm.isomorphic';
 import { minimaxHeuristic, minimaxModelsToModelDescriptions } from './openai/models/minimax.models';
 import { nousResearchHeuristic, nousResearchModelsToModelDescriptions } from './openai/models/nousresearch.models';
 import { novitaHeuristic, novitaModelsToModelDescriptions } from './openai/models/novita.models';
@@ -70,6 +70,8 @@ import { unslothAttachServerStatus, unslothHeuristic, unslothModelsToModelDescri
 // -- Dispatch types --
 
 export type ListModelsDispatch<TWireModels = any> = {
+  // returns the listing's own promise: wrapped as `async () => fetchX()` a rejection (a missing key) gets its handler one
+  // microtask late, and Vercel's Edge runtime logs it meanwhile as an error with a stack, beside the line the router logs
   fetchModels: () => Promise<TWireModels>;
   convertToDescriptions: (wireModels: TWireModels) => ReadonlyArray<ModelDescriptionSchema>;
   accessStatus?: (wireModels: TWireModels) => ListModelsAccessStatus | undefined; // what the vendor told about the key, where it does
@@ -237,7 +239,9 @@ function _listModelsCreateDispatch(access: AixAPI_Access, signal?: AbortSignal):
           _wire?.logRequest('GET', url, headers);
           const wireModels = await fetchJsonOrTRPCThrow({ url, headers, name: 'Gemini', signal });
           _wire?.logResponse(wireModels);
-          const detailedModels = GeminiWire_API_Models_List.Response_schema.parse(wireModels).models;
+          // a model of a new shape is dropped, not the whole list; the DEV check below reports the drop
+          const detailedModels = GeminiWire_API_Models_List.Response_schema.parse(wireModels).models
+            .flatMap(wireModel => GeminiWire_API_Models_List.Model_schema.safeParse(wireModel).data ?? []);
 
           // [DEV] check for stale/unknown model definitions
           geminiValidateParserOutput_DEV(wireModels, detailedModels);
@@ -360,14 +364,14 @@ function _listModelsCreateDispatch(access: AixAPI_Access, signal?: AbortSignal):
     case 'xai':
       // [xAI]: custom models listing
       return createListModelsDispatch({
-        fetchModels: async () => xaiFetchModelDescriptions(access),
+        fetchModels: () => xaiFetchModelDescriptions(access),
         convertToDescriptions: models => models.sort(xaiModelSort),
       });
 
     case 'lmstudio':
       // [LM Studio]: custom models listing with native API
       return createListModelsDispatch({
-        fetchModels: async () => lmStudioFetchModels(access),
+        fetchModels: () => lmStudioFetchModels(access),
         convertToDescriptions: (response) => lmStudioModelsToModelDescriptions(response.models),
       });
 
@@ -395,14 +399,14 @@ function _listModelsCreateDispatch(access: AixAPI_Access, signal?: AbortSignal):
     case 'cerebras':
       // [Cerebras] custom listing: rich public catalog + Cloudflare UA workaround live in cerebras.models.ts
       return createListModelsDispatch({
-        fetchModels: async () => cerebrasFetchModelDescriptions(access, signal),
+        fetchModels: () => cerebrasFetchModelDescriptions(access, signal),
         convertToDescriptions: (descriptions) => descriptions,
       });
 
     case 'openrouter':
       // [OpenRouter] custom listing: the key endpoint is asked beside the public list, in openrouter.models.ts
       return createListModelsDispatch({
-        fetchModels: async () => openRouterFetchListing(access, signal),
+        fetchModels: () => openRouterFetchListing(access, signal),
         convertToDescriptions: openRouterListingToModelDescriptions,
         accessStatus: ({ accessStatus }) => accessStatus,
       });
@@ -494,7 +498,7 @@ function _listModelsCreateDispatch(access: AixAPI_Access, signal?: AbortSignal):
             case 'deepseek':
               return maybeModels
                 .filter(({ id }) => deepseekModelFilter(id))
-                .map(({ id }) => deepseekModelToModelDescription(id))
+                .map(({ id }) => deepseekModelToModelDescription(id, llmsDeepseekWire(access.dsProtocol, access.oaiHost)))
                 // an inject step lived here twice (V3.2-Speciale, the V4.1-Flash beta) for ids /models never listed
                 .sort(deepseekModelSort);
 

@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 
-import { Box, Button, FormControl, Link, Typography } from '@mui/joy';
+import { Alert, Box, Button, FormControl, Link, Typography } from '@mui/joy';
 import KeyIcon from '@mui/icons-material/Key';
 import LinkIcon from '@mui/icons-material/Link';
 import PlayArrowRoundedIcon from '@mui/icons-material/PlayArrowRounded';
@@ -18,7 +18,7 @@ import { modelPickOrAuto } from '~/common/util/modelPickUtils';
 import { useToggleableBoolean } from '~/common/util/hooks/useToggleableBoolean';
 
 import type { DCredentialsApiKey, DSpeexEngine, DSpeexEngineAny, DSpeexVendorType, DVoiceElevenLabs, DVoiceGemini, DVoiceInworld, DVoiceLocalAI, DVoiceOpenAI, DVoiceWebSpeech } from '../speex.types';
-import { SPEEX_AUTO_MODELS, SPEEX_MODELS, SPEEX_PREVIEW_STREAM, SPEEX_PREVIEW_TEXT } from '../speex.config';
+import { SPEEX_AUTO_MODELS, SPEEX_MODELS, SPEEX_OPENAI_REALTIME_MODEL, SPEEX_PREVIEW_STREAM, SPEEX_PREVIEW_TEXT } from '../speex.config';
 import { SpeexVoiceAutocomplete } from './SpeexVoiceAutocomplete';
 import { SpeexVoiceSelect } from './SpeexVoiceSelect';
 import { speakText } from '../speex.client';
@@ -197,9 +197,10 @@ export function SpeexConfigureEngineFull(props: {
         parent-grid cell so the Topic's grid gap only applies between sections. */}
     <div>
       <ExpanderSection
-        title={`${engine.label} synthesis`}
+        title={`${engine.label} options`}
         initialExpanded={true}
         persistentDivider
+        isCollapsible={false}
       >
         <Box sx={_styles.sectionBody}>
 
@@ -501,9 +502,10 @@ function LocalAIConfig({ engine, onUpdate, isMobile }: {
 
 
 const _OPENAI_TTS_LABELS: FormChipModelLabels<typeof SPEEX_MODELS.openai[number]> = {
-  'gpt-4o-mini-tts': { label: 'GPT-4o Mini', description: 'Expressive' },
-  'tts-1': { label: 'TTS-1', description: 'Fast' },
-  'tts-1-hd': { label: 'TTS-1-HD', description: 'Quality' },
+  'gpt-4o-mini-tts': { label: 'GPT-4o Mini', description: 'Until Jan 6' },
+  'tts-1': { label: 'TTS-1', description: 'Until Jan 6' },
+  'tts-1-hd': { label: 'TTS-1-HD', description: 'Until Jan 6' },
+  'gpt-realtime-2.1-mini': { label: 'Realtime Mini', description: 'Slower start' },
 };
 
 function OpenAIConfig({ engine, onUpdate, isMobile }: {
@@ -532,6 +534,13 @@ function OpenAIConfig({ engine, onUpdate, isMobile }: {
   }, [onUpdate, voice]);
 
   return <>
+
+    {/* the retiring models: gone from the catalog on the date, so this goes with them */}
+    {effectiveModel !== SPEEX_OPENAI_REALTIME_MODEL && (
+      <Alert color='warning'>
+        OpenAI retires GPT-4o Mini, TTS-1 and TTS-1-HD on January 6, 2027. Auto then moves to Realtime Mini: slower to start, no Fable, Nova or Onyx voices.
+      </Alert>
+    )}
 
     <FormChipModelControl
       catalog={SPEEX_MODELS.openai}
@@ -563,11 +572,11 @@ function OpenAIConfig({ engine, onUpdate, isMobile }: {
       sliderSx={{ maxWidth: 220, my: -0.5 }}
     />
 
-    {effectiveModel === 'gpt-4o-mini-tts' && (
+    {(effectiveModel === 'gpt-4o-mini-tts' || effectiveModel === 'gpt-realtime-2.1-mini') && (
       <FormTextField
         autoCompleteId='speex-openai-instruction'
         title='Instruction'
-        description={isMobile ? undefined : '4o Mini only'}
+        description={isMobile ? undefined : 'Voice style'}
         placeholder='e.g., Speak with joy'
         value={voice.ttsInstruction ?? ''}
         onChange={(text) => onUpdate({ voice: { ...voice, ttsInstruction: text } })}

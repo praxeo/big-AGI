@@ -43,6 +43,8 @@ const _paramIdToInterface: { paramIds: DModelParameterId[], iface: DModelInterfa
     paramIds: [
       'llmVndAntWebFetch',
       'llmVndAntWebSearch',
+      'llmVndDeepseekReadUrl',
+      'llmVndDeepseekWebSearch',
       'llmVndGeminiGoogleSearch',
       'llmVndGeminiUrlContext',
       'llmVndMoonshotWebSearch',
@@ -317,7 +319,6 @@ export function fromManualMapping(mappings: ReadonlyArray<KnownModel | KnownLink
   if (m.benchmark) md.benchmark = m.benchmark;
   if (m.chatPrice) md.chatPrice = m.chatPrice;
   if (hidden) md.hidden = true;
-  if (m.initialTemperature !== undefined) md.initialTemperature = m.initialTemperature;
 
   return md;
 }

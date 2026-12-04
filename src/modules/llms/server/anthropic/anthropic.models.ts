@@ -1,7 +1,7 @@
 import * as z from 'zod/v4';
 
 import type { DModelParameterId } from '~/common/stores/llms/llms.parameters';
-import { LLM_IF_ANT_PromptCaching, LLM_IF_ANT_ToolsSearch, LLM_IF_HOTFIX_NoTemperature, LLM_IF_OAI_Chat, LLM_IF_OAI_Fn, LLM_IF_OAI_Reasoning, LLM_IF_OAI_Vision } from '~/common/stores/llms/llms.types';
+import { LLM_IF_ANT_PromptCaching, LLM_IF_ANT_ToolsSearch, LLM_IF_NoTemperature, LLM_IF_OAI_Chat, LLM_IF_OAI_Fn, LLM_IF_OAI_Reasoning, LLM_IF_OAI_Vision } from '~/common/stores/llms/llms.types';
 import { Release } from '~/common/app.release';
 
 import type { ModelDescriptionSchema, OrtVendorLookupResult } from '../llm.server.types';
@@ -22,8 +22,8 @@ const IF_4 = [LLM_IF_OAI_Chat, LLM_IF_OAI_Vision, LLM_IF_OAI_Fn, LLM_IF_ANT_Prom
 const ANT_PRICE_TOOLS: NonNullable<ModelDescriptionSchema['chatPrice']>['tools'] = { webSearch: 10 };
 const IF_4_R = [...IF_4, LLM_IF_OAI_Reasoning];
 // 4.7+: temperature/top_p/top_k return 400; HOTFIX strips temperature client-side (top_p handled in dispatch)
-const IF_47 = [...IF_4, LLM_IF_HOTFIX_NoTemperature];
-const IF_47_R = [...IF_4_R, LLM_IF_HOTFIX_NoTemperature];
+const IF_47 = [...IF_4, LLM_IF_NoTemperature];
+const IF_47_R = [...IF_4_R, LLM_IF_NoTemperature];
 
 
 // Anthropic Parameters Semantics:
@@ -99,9 +99,8 @@ const _hardcodedAnthropicThinkingVariants: ModelVariantMap & { [id: string]: { i
     parameterSpecs: [
       { paramId: 'llmVndAntThinkingBudget', hidden: true, initialValue: -1 /* FORCE adaptive - 4.8 rejects budget_tokens */ },
       { paramId: 'llmVndAntEffort', enumValues: ['low', 'medium', 'high', 'xhigh', 'max'] },
-      // TODO 2026-11-30: fast mode deprecated 2026-10-30, HARD REMOVAL on this date - speed:'fast' will then return
-      // an error (unlike Opus 4.6's silent no-op removal). Drop 'fast_2x' here once removed; migrate users to Opus 5.5.
-      { paramId: 'llmVndAntInfSpeed', enumValues: ['fast_2x'] }, // 2x tier on 4.8 (vs 4.7/4.6's 6x)
+      // fast mode REMOVED by Anthropic 2026-11-30 (hard removal): speed:'fast' now returns an error. Toggle dropped;
+      // migrate fast-mode users to Opus 5.5.
       ...ANT_TOOLS_DYNAMIC,
     ],
     benchmark: { cbaElo: 1481 }, // claude-opus-4-8-high
@@ -170,8 +169,9 @@ const _hardcodedAnthropicThinkingVariants: ModelVariantMap & { [id: string]: { i
 
   'claude-sonnet-4-5-20250929': {
     idVariant: 'thinking',
+    hidden: true, // retired November 30, 2026 - superseded by Sonnet 5.5
     label: 'Claude Sonnet 4.5 (Thinking)',
-    description: 'Claude Sonnet 4.5 with extended thinking mode enabled for complex reasoning',
+    description: 'Claude Sonnet 4.5 with extended thinking mode enabled for complex reasoning. Retired November 30, 2026.',
     maxCompletionTokens: 64000,
     interfaces: [...IF_4_R, LLM_IF_ANT_ToolsSearch],
     parameterSpecs: [
@@ -498,9 +498,8 @@ export const hardcodedAnthropicModels = llmsDefineModels<_AnthropicModelDef>()([
     interfaces: [...IF_47, LLM_IF_ANT_ToolsSearch],
     parameterSpecs: [
       { paramId: 'llmVndAntEffort', enumValues: ['low', 'medium', 'high', 'xhigh', 'max'] },
-      // TODO 2026-11-30: fast mode deprecated 2026-10-30, HARD REMOVAL on this date - speed:'fast' will then return
-      // an error (unlike Opus 4.6's silent no-op removal). Drop 'fast_2x' here once removed; migrate users to Opus 5.5.
-      { paramId: 'llmVndAntInfSpeed', enumValues: ['fast_2x'] }, // fast mode: research preview, API only; 2x tier ($10/$50 vs std $5/$25), unlike 4.7/4.6's 6x
+      // fast mode REMOVED by Anthropic 2026-11-30 (hard removal): speed:'fast' now returns an error. Toggle dropped;
+      // migrate fast-mode users to Opus 5.5.
       ...ANT_TOOLS_DYNAMIC,
     ],
     // Opus 4.8: flat $5/$25 pricing across entire 1M context window (same as Opus 4.7). Inherits Opus 4.7 API constraints:
@@ -586,10 +585,11 @@ export const hardcodedAnthropicModels = llmsDefineModels<_AnthropicModelDef>()([
     benchmark: { cbaElo: 1469 }, // claude-opus-4-5-20251101
   },
   {
-    id: 'claude-sonnet-4-5-20250929', // Deprecated: September 30, 2026 | Retiring: November 30, 2026 | Replacement: claude-sonnet-5-5
-    label: 'Claude Sonnet 4.5',
+    hidden: true, // Deprecated: September 30, 2026 | Retired: November 30, 2026 | Replacement: claude-sonnet-5-5
+    id: 'claude-sonnet-4-5-20250929', // Retired (except on Bedrock and OpenRouter)
+    label: 'Claude Sonnet 4.5 [Retired]',
     pubDate: '20250929',
-    description: 'Previous best combination of speed and intelligence for complex agents and coding. Retiring November 30, 2026.',
+    description: 'Previous best combination of speed and intelligence for complex agents and coding. Retired November 30, 2026 (except on Bedrock and OpenRouter).',
     contextWindow: 200000,
     maxCompletionTokens: 64000,
     interfaces: [...IF_4, LLM_IF_ANT_ToolsSearch],
@@ -744,7 +744,7 @@ export function llmsAntValidateModelDefs_DEV(availableModels: AnthropicWire_API_
   if (DEV_DEBUG_ANTHROPIC_MODELS) {
     llmDevCheckModels_DEV('Anthropic', availableModels.map(m => m.id), hardcodedAnthropicModels.map(m => m.id), {
       // deliberate keeps: invite-only Mythos 5.2/5.1/5 + retired ids still served by Bedrock/OpenRouter (file header rule)
-      ignoreStale: ['claude-mythos-5-2', 'claude-mythos-5-1', 'claude-mythos-5', 'claude-opus-4-1-20250805'],
+      ignoreStale: ['claude-mythos-5-2', 'claude-mythos-5-1', 'claude-mythos-5', 'claude-sonnet-4-5-20250929', 'claude-opus-4-1-20250805'],
     });
     _llmsAntCheckApiCapabilities_DEV(availableModels);
     _llmsAntCheckInfSpeedTiers_DEV();
@@ -926,7 +926,7 @@ function _llmBedrockToAnthropicModelId(bedrockBaseId: string): string | undefine
 const _BEDROCK_ANT_IF_ALLOWLIST: ReadonlySet<string> = new Set([
   LLM_IF_OAI_Chat, LLM_IF_OAI_Vision, LLM_IF_OAI_Fn, LLM_IF_OAI_Reasoning,
   LLM_IF_ANT_PromptCaching,
-  LLM_IF_HOTFIX_NoTemperature, // keep: Bedrock rejects temperature for the same models as the direct API ('"temperature" is deprecated for this model.')
+  LLM_IF_NoTemperature, // keep: Bedrock rejects temperature for the same models as the direct API ('"temperature" is deprecated for this model.')
 ] as const);
 
 // [2026-08-05, live-probed] Bedrock's output_config.effort reject is a 4.5-GENERATION limit, not Bedrock-wide:
@@ -1016,6 +1016,5 @@ export function llmOrtAntLookup_ThinkingVariants(orModelName: string): OrtVendor
     ?.filter((spec) => _ORT_ANT_PARAM_ALLOWLIST.has(spec.paramId))
     .map((spec) => ({ ...spec }));
 
-  // initialTemperature: not set - Anthropic models use the global fallback (0.5)
   return { pubDate: model.pubDate, interfaces, parameterSpecs };
 }

@@ -7,13 +7,13 @@ import type { Immutable } from '~/common/types/immutable.types';
 import type { MaybePromise } from '~/common/types/useful.types';
 import { AIVndAntInlineFilesPolicy, getVndAntInlineFiles, getVndGeminiVertexLinks } from '~/common/stores/store-ai';
 import { AudioPlayer } from '~/common/util/audio/AudioPlayer';
-import { DLLM, DLLMId, LLM_IF_GEM_Interactions, LLM_IF_HOTFIX_NoTemperature, LLM_IF_OAI_Responses, LLM_IF_Outputs_Audio, LLM_IF_Outputs_Image, LLM_IF_Outputs_NoText } from '~/common/stores/llms/llms.types';
+import { DLLM, DLLMId, LLM_IF_GEM_Interactions, LLM_IF_NoTemperature, LLM_IF_OAI_Responses, LLM_IF_Outputs_Audio, LLM_IF_Outputs_Image, LLM_IF_Outputs_NoText } from '~/common/stores/llms/llms.types';
 import { DMessage, DMessageGenerator, createGeneratorAIX_AutoLabel } from '~/common/stores/chat/chat.message';
-import type { DMessageTerminalOutcome } from '~/common/stores/chat/chat.message.outcome';
+import { type DMessageTerminalOutcome, messageTerminalOutcome } from '~/common/stores/chat/chat.message.outcome';
 import { DMetricsChatGenerate_Lg, DMetricsChatGenerate_Md, metricsChatGenerateLgToMd, metricsComputeChatGenerateCostsMd, } from '~/common/stores/metrics/metrics.chatgenerate';
 import { DModelParameterValues, getAllModelParameterValues } from '~/common/stores/llms/llms.parameters';
 import { apiAsync, apiStream } from '~/common/util/trpc.client';
-import { createErrorContentFragment, DMessageContentFragment, DMessageErrorPart, DMessageVoidFragment, isContentFragment, isErrorPart } from '~/common/stores/chat/chat.fragments';
+import { createAixIssueContentFragment, DMessageContentFragment, DMessageVoidFragment, fragmentFailureText } from '~/common/stores/chat/chat.fragments';
 import { findLLMOrThrow } from '~/common/stores/llms/store-llms';
 import type { AIVndOaiBeamSandboxPolicy } from '~/common/stores/store-ai';
 import { getAixInspectorEnabled } from '~/common/stores/store-ui';
@@ -29,10 +29,12 @@ import { webGeolocationCached } from '~/common/util/webGeolocationUtils';
 // NOTE: pay particular attention to the "import type", as this is importing from the server-side Zod definitions
 import type { AixAPI_Access, AixAPI_ConnectionOptions_ChatGenerate, AixAPI_Context_ChatGenerate, AixAPI_Model, AixAPIChatGenerate_Request, AixTools_ToolDefinition, AixTools_ToolsPolicy } from '../server/api/aix.wiretypes';
 
+import { aixIssue, aixIssuePlainText } from '../shared/aix.issues';
+
 import { AixStreamRetry } from './aix.client.retry';
 import { ReassemblerParticleTransforms, ContentReassembler } from './ContentReassembler';
 import { aixCGR_ChatSequence_FromDMessagesOrThrow, aixCGR_FromSimpleText, aixCGR_SystemMessage_FromDMessageOrThrow, AixChatGenerate_TextMessages, clientHotFixGenerateRequest_ApplyAll } from './aix.client.chatGenerateRequest';
-import { aixClassifyStreamingError } from './aix.client.errors';
+import { aixClassifyStreamingError, AixIssueThrow } from './aix.client.errors';
 import { aixClientDebuggerGetRBO, getAixDebuggerNoStreaming } from './debugger/memstore-aix-client-debugger';
 import { createClientAnthropicFileInlineTransform } from './aix.client.transform-antFileInline';
 import { withDecimator } from './withDecimator';
@@ -58,7 +60,8 @@ async function _loadCsfModuleOrThrow(): Promise<typeof import('./aix.client.dire
   try {
     return await import('./aix.client.direct-chatGenerate');
   } catch (error) {
-    throw new Error(`Direct connection unsuccessful: ${(error as any)?.message || 'unknown loading error'}`, { cause: error });
+    const message = (error as any)?.message || 'unknown loading error';
+    throw new AixIssueThrow(`Direct connection unsuccessful: ${message}`, aixIssue('aix-load', 'failed', { detail: message }), { cause: error });
   }
 }
 
@@ -83,6 +86,7 @@ export function aixCreateModelFromLLMParameters(
     llmVndAntEffort, llmVndGemEffort, llmVndOaiEffort, llmVndMiscEffort,
     llmVndAntCodeSandbox, llmVndAntInfSpeed, llmVndAntSkills, llmVndAntThinkingBudget, llmVndAntWebDynamic, llmVndAntWebFetch, llmVndAntWebFetchMaxUses, llmVndAntWebSearch, llmVndAntWebSearchMaxUses,
     llmVndBedrockAPI,
+    llmVndDeepseekReadUrl, llmVndDeepseekWebSearch,
     llmVndGeminiAgentViz, llmVndGeminiAspectRatio, llmVndGeminiImageSize, llmVndGeminiCodeExecution, llmVndGeminiComputerUse, llmVndGeminiGoogleSearch, llmVndGeminiMediaResolution, llmVndGeminiThinkingBudget, llmVndGeminiUrlContext,
     // llmVndMoonshotWebSearch,
     llmVndOaiReasoningMode, llmVndOaiRestoreMarkdown, llmVndOaiServiceTier, llmVndOaiVerbosity, llmVndOaiWebSearchContext, llmVndOaiWebSearchGeolocation, llmVndOaiImageGeneration, llmVndOaiCodeInterpreter,
@@ -93,11 +97,7 @@ export function aixCreateModelFromLLMParameters(
 
   // llmRef is absolutely required
   if (!llmRef)
-    throw new Error(`AIX: Error in configuration for model ${debugLlmId} (missing ref, temperature): ${JSON.stringify(llmParameters)}`);
-
-  // llmTemperature is highly recommended, so we display a note if it's missing
-  if (llmTemperature === undefined)
-    console.warn(`[DEV] AIX: Missing temperature for model ${debugLlmId}, using default.`);
+    throw new Error(`AIX: Error in configuration for model ${debugLlmId} (missing ref): ${JSON.stringify(llmParameters)}`);
 
   // Output modalities
   const acceptsOutputs: AixAPI_Model['acceptsOutputs'] = [];
@@ -112,7 +112,7 @@ export function aixCreateModelFromLLMParameters(
   // Client-side late stage model HotFixes
   // [2026-07-09, OpenAI] effort 'none' unlocks temperature on NoTemperature reasoning models (sweep-verified 0..2 on
   // GPT-5.x at reasoning_effort=none); only OpenAI defs combine the hotfix with llmVndOaiEffort, so the bypass is vendor-scoped
-  const hotfixOmitTemperature = llmInterfaces.includes(LLM_IF_HOTFIX_NoTemperature) && llmVndOaiEffort !== 'none';
+  const hotfixOmitTemperature = llmInterfaces.includes(LLM_IF_NoTemperature) && llmVndOaiEffort !== 'none';
 
   // User Geolocation
   let userGeolocation: AixAPI_Model['userGeolocation'] | undefined;
@@ -152,6 +152,10 @@ export function aixCreateModelFromLLMParameters(
 
     // Bedrock
     ...(llmVndBedrockAPI ? { vndBedrockAPI: llmVndBedrockAPI } : {}),
+
+    // DeepSeek
+    ...(llmVndDeepseekReadUrl === 'auto' ? { vndDeepseekReadUrl: llmVndDeepseekReadUrl } : {}),
+    ...(llmVndDeepseekWebSearch === 'auto' ? { vndDeepseekWebSearch: llmVndDeepseekWebSearch } : {}),
 
     // Gemini
     ...(llmVndGeminiInteractions ? { vndGeminiAPI: 'interactions-agent' } : {}),
@@ -229,7 +233,7 @@ export function aixDecorateModelFromGlobals(model: AixAPI_Model, decorations: {
 
 interface AixClientOptions {
   abortSignal: AbortSignal | 'NON_ABORTABLE'; // 'NON_ABORTABLE' is a special case for non-abortable operations
-  throttleParallelThreads?: number; // 0: disable, 1: default throttle (12Hz), 2+ reduce frequency with the square root
+  throttleParallelThreads?: number; // streaming updates: 0 sends every one, 1 paces them (15Hz desktop/12Hz mobile), 2+ slower by the square root - a caller that draws them takes this from aixThrottleUnits()
   llmResponseHint?: 'short'; // the caller expects a short reply (a title, a prompt): the text facade lowers a larger output budget
 
   // [Reattach] Internal hook - set by `aixReattachContent_DMessage_orThrow`. When present, seeds the LL
@@ -300,11 +304,10 @@ function _oaiContainerRelease(containerId: string): void {
 
 // --- L3 - Conversation-level generation (builds chat request, error wrapping) ---
 
-/** L3 return: final DMessage-compatible object + terminal outcome. errorMessage is only set for pre-LL errors. */
+/** L3 return: final DMessage-compatible object + terminal outcome. A failure, in the stream loop or outside it (a pre-LL error), is an issue part of the message: messageFailureText(lastDMessage.fragments) */
 export type AixChatGenerateContent_FromConversation_Result = {
   lastDMessage: AixChatGenerateContent_DMessageGuts,
   outcome: AixChatGenerateTerminal_LL,
-  outcomeFailedMessage?: string,
 };
 
 /**
@@ -388,20 +391,32 @@ export async function aixChatGenerateContent_DMessage_FromConversation(
 
   } catch (error: any) {
 
-    // pre-LL error (e.g. LLM not found, service misconfigured, content assembly error) - the LL likly never ran
+    // pre-LL error (e.g. LLM not found, service misconfigured, content assembly error, the Direct Connection bundle not
+    // loading), or a throw after the LL ran: its post-processing, the caller's own final update
     console.warn('[DEV] aixChatGenerateContent error:', { error });
     const errorMessage = error.message || (typeof error === 'string' ? error : 'Chat stopped.');
+    const { generator } = lastDMessage;
+    // a generation that had ended keeps its verdict: the record is a notice after it; else the record fails it
+    const ended = generator.endedAt !== undefined;
+    const issue = error instanceof AixIssueThrow ? error.issue
+      : aixIssue(ended || lastDMessage.fragments.length ? 'aix-unknown' : 'aix-prepare', ended ? 'notice' : 'failed', { detail: errorMessage });
     lastDMessage = {
-      fragments: [...lastDMessage.fragments, createErrorContentFragment(`Issue: ${errorMessage}`)],
-      generator: { ...lastDMessage.generator, tokenStopReason: 'issue', endedAt: Date.now() },
+      fragments: [...lastDMessage.fragments, createAixIssueContentFragment(issue)],
+      generator: ended ? generator : { ...generator, tokenStopReason: 'issue', endedAt: Date.now() },
       pendingIncomplete: false,
-    }
+    };
+    const outcome = messageTerminalOutcome(lastDMessage);
 
     // final update
-    // emitted because we modify the contents above, and the logic may use the callback rather than the final return value's message
-    await onStreamingUpdate(lastDMessage /* last we heard + the error */, true);
+    // emitted because we modify the contents above, and the logic may use the callback rather than the final return value's message;
+    // guarded: the throw may have come from this same callback
+    try {
+      await onStreamingUpdate(lastDMessage /* last we heard + the record */, true);
+    } catch (callbackError) {
+      console.error('[DEV] aixChatGenerateContent: final update failed:', { callbackError });
+    }
 
-    return { outcome: 'failed', lastDMessage, outcomeFailedMessage: errorMessage };
+    return { outcome, lastDMessage };
 
   } finally {
 
@@ -434,13 +449,13 @@ interface _AixChatGenerateText_Simple {
  * L2-S - Simpler facade to text-only inputs and text-only outputs - and nothing else. Old-school V1-like API.
  *
  * NOTE: this is a simplified version of the `aixChatGenerateContent_DMessage` function, with text-only inputs and outputs.
- * NOTE: it's missing throttling; there's the chance we could abstract and consolidate the two functions, because they are
- * NOTE: very similar in structure, just the inputs/outputs (and verifiers and transformations) are different.
+ * NOTE: there's the chance we could abstract and consolidate the two functions, because they are very similar in
+ * NOTE: structure, just the inputs/outputs (and verifiers and transformations) are different.
  *
  * Contract - expects ONLY text/text in/out (e.g. no Tools, no upstream Error messages, no Empty messages):
  * - User aborts are thrown as AbortError
  * - Other issues are thrown as Error
- * - Aix issues (network, model, etc.) that became error fragments are re-thrown as Error
+ * - Aix issues (network, model, etc.) that failed the generation (`aix.issue` parts, read with fragmentFailureText) are re-thrown as Error
  *
  * @throws AbortError if the user aborts the operation
  * @throws Error if there are issues with the LLM Output, the Upstream AI service, the Aix API
@@ -540,10 +555,10 @@ export async function aixChatGenerateText_Simple(
   if (state.text === null)
     throw new Error('AIX: Empty text response.');
 
-  // throw if there are error fragments
+  // throw if an issue failed the generation; an issue it survived is not a failure
   const errorMessage = llFinal.fragments
-    .filter(f => isContentFragment(f) && isErrorPart(f.part))
-    .map(f => (f.part as DMessageErrorPart).error).join('\n');
+    .map(fragmentFailureText)
+    .filter(text => text !== null).join('\n');
   if (errorMessage)
     throw new Error('AIX: Error in response: ' + errorMessage);
 
@@ -566,10 +581,11 @@ export async function aixChatGenerateText_Simple(
 /**
  * Down-casts the LL to plain text, and updates the destination object.
  * - text -> text
- * - error -> inline error text: DO NOT THROW HERE, as the LL will catch it and add another error part with the same text
- * - tool -> throw: the LL will catch it and add the error text. However when done outside the LL (secondary usage) this will throw freely
+ * - error, and an issue that failed the generation -> inline error text: DO NOT THROW HERE. An issue it survived (a lost
+ *   image, a failed hosted tool) is not the model's text: a title or summary leaves it out
+ * - tool -> throw: inside the LL the reassembler logs a throw of the update callback; after the LL it reaches the caller
  */
-function _llToL2Simple({ fragments, generator }: AixChatGenerateContent_LL, dest: _AixChatGenerateText_Simple) {
+export function _llToL2Simple({ fragments, generator }: AixChatGenerateContent_LL, dest: _AixChatGenerateText_Simple) { // exported for its test
   // transfer generator by reference - already structurally shared
   dest.generator = generator;
 
@@ -586,6 +602,13 @@ function _llToL2Simple({ fragments, generator }: AixChatGenerateContent_LL, dest
       case 'error':
         dest.text += (dest.text ? '\n' : '') + fragment.part.error;
         break;
+      case 'aix.issue': {
+        // only what failed the generation (shown while streaming, then thrown): a caller's result holds what the model wrote
+        const failureText = fragmentFailureText(fragment);
+        if (failureText !== null)
+          dest.text += (dest.text ? '\n' : '') + failureText;
+        break;
+      }
       case 'tool_invocation':
         throw new Error(`AIX: Unexpected tool invocation ${fragment.part.invocation?.type === 'function_call' ? fragment.part.invocation.name : fragment.part.id} in the Text response.`);
       case 'annotations': // citations - ignored
@@ -629,7 +652,7 @@ type _AixChatGenerateContent_DMessageGuts_WithOutcome = AixChatGenerateContent_D
  * Contract:
  * - empty fragments means no content yet, and no error
  * - pendingIncomplete is true until the final update & final object (or unless this throws)
- * - errors become Error fragments, and they can be dialect-sent, dispatch-excepts, client-read issues or even user aborts
+ * - failures become `aix.issue` parts (read with fragmentFailureText / messageFailureText): dialect-sent, dispatch-excepts, client-read issues
  * @throws Error if the LLM is not found or other misconfigurations, but handles most other errors internally.
  *
  * Features:
@@ -723,17 +746,18 @@ export async function aixChatGenerateContent_DMessage_orThrow<TServiceSettings e
   _llToDMessageGuts(llFinal, dMessage);
   const metrics = _finalizeLlmMetricsWithCosts(cgMetricsLg, llm, llmParameters, `aix_chatgenerate_content-${aixContext.name}`);
   if (metrics) dMessage.generator = { ...dMessage.generator, metrics };
-  dMessage.pendingIncomplete = false;
 
-  // [#1114] resolve Gemini/Vertex AI grounding redirect links before the final update, so every caller (chat, Beam, reattach)
-  // gets them with completion, whatever the outcome: failed and truncated replies show their partial content too. After a user
-  // stop the aborted signal skips the server: only links already resolved in the session are rewritten, the rest stay for the chip
+  // [#1114] resolve Vertex AI redirect links before the final update, for every caller and outcome. After a Stop only links known
+  // to the session are rewritten, the rest stay for the chip. While links fail, completion waits up to a minute (#1270), showing
+  // a placeholder that the final update drops
   if (getVndGeminiVertexLinks() === 'resolve') {
-    const { rewritten } = await vertexLinksResolveFragments(dMessage.fragments, clientOptions.abortSignal);
+    const { rewritten } = await vertexLinksResolveFragments(dMessage.fragments, clientOptions.abortSignal,
+      onStreamingUpdate && (placeholder => onStreamingUpdate({ ...dMessage, fragments: [...dMessage.fragments, placeholder] }, false)));
     if (rewritten.length) dMessage.fragments = dMessage.fragments.map(fragment => rewritten.find(({ fId }) => fId === fragment.fId) ?? fragment);
   }
 
-  // final update
+  // final update: complete only now, the link pass above still counts as generation
+  dMessage.pendingIncomplete = false;
   await onStreamingUpdate?.(dMessage, true);
 
   // return DMessageGuts spread + outcome
@@ -742,7 +766,8 @@ export async function aixChatGenerateContent_DMessage_orThrow<TServiceSettings e
 
 function _llToDMessageGuts({ fragments, generator }: AixChatGenerateContent_LL, dest: AixChatGenerateContent_DMessageGuts) {
   // transfer fragments by reference - safe because the accumulator replaces (never mutates) its arrays
-  // cast: LL enforces ReadonlyArray (no .push on accumulator), DMessage uses mutable arrays - the boundary is here
+  // cast: the LL values are deeply immutable, DMessage uses mutable arrays - the boundary is here, and past it the types
+  // no longer stop a caller from writing into what the accumulator still holds
   dest.fragments = fragments as (DMessageContentFragment | DMessageVoidFragment)[];
 
   // transfer generator by reference - already structurally shared by the reassembler
@@ -865,13 +890,14 @@ export async function aixDeleteUpstreamContent_orThrow(
 /**
  * Streaming accumulator for LL ChatGenerate - the live view during streaming.
  *
- * Structural sharing contract (Zustand-style):
- * - .fragments and .generator are REPLACED with new references on each LL update, never mutated in place
+ * Structural sharing contract (Zustand-style), held by the types: the two values are deeply immutable
+ * - .fragments and .generator are REPLACED with new references on each LL update, never mutated in place: an in-place
+ *   write does not compile, in the reassembler that owns them or in a consumer
  * - Callers receive stable snapshots by reference - safe to forward to stores, do not mutate
  */
 export interface AixChatGenerateContent_LL {
-  fragments: ReadonlyArray<DMessageContentFragment | DMessageVoidFragment>;
-  generator: Readonly<DMessageGenerator>;
+  readonly fragments: Immutable<(DMessageContentFragment | DMessageVoidFragment)[]>;
+  readonly generator: Immutable<DMessageGenerator>;
 }
 
 /**
@@ -888,7 +914,7 @@ export interface AixChatGenerateContent_LL_Result extends AixChatGenerateContent
  * reassembler derives from the final message (one outcome function, no parallel classification).
  * - 'completed': model responded and stopped cleanly - the only success
  * - 'truncated': model ran out of tokens - an error typed apart (warning, not danger); the partial output is kept, not usable
- * - 'failed':    error occurred (error fragments carry the detail)
+ * - 'failed':    error occurred (the `aix.issue` part that failed carries the detail)
  * - 'aborted':   user cancelled
  */
 export type AixChatGenerateTerminal_LL = DMessageTerminalOutcome;
@@ -917,8 +943,8 @@ async function _aixChatGenerateContent_LL(...args: Parameters<typeof _aixChatGen
  * - empty fragments means no content yet, and no error
  * - wireStreaming hints the wire transport (SSE vs single response), but can be respected or not by the dispatch (e.g. SSE-only APIs ignore a `false` value)
  *   - onReassemblyUpdate is optional, you can ignore the updates and await the final result
- * - errors become Error fragments, and they can be dialect-sent, dispatch-excepts, client-read issues or even user aborts
- *   - DOES NOT THROW, but the final accumulator may contain error fragments
+ * - failures become `aix.issue` parts (read with fragmentFailureText / messageFailureText): dialect-sent, dispatch-excepts, client-read issues
+ *   - DOES NOT THROW, but the final accumulator may contain an issue part that failed the generation
  * - empty fragments:
  *   - in the interim updates, means no content yet
  *   - in the final update, means there was no content received at all
@@ -937,7 +963,7 @@ async function _aixChatGenerateContent_LL(...args: Parameters<typeof _aixChatGen
  * @param wireStreaming the effective wire-level streaming decision (already collapsed from caller preference + model/hotfix constraints); drives tRPC `streaming` field and downstream dispatch body shape
  * @param initialGenerator generator initial value, which will be updated for every new piece of information received
  * @param abortSignal allows the caller to stop the operation
- * @param throttleParallelThreads allows the caller to limit the number of parallel threads
+ * @param throttleParallelThreads paces the streaming updates to the caller: 0 for every one, N for N views streaming side by side (withDecimator)
  *
  * The output is an accumulator object with the fragments and generator.
  *
@@ -1026,13 +1052,13 @@ async function _aixChatGenerateContent_LL_unlocked(
     },
     abortSignal,
   );
-  const accumulator_LL = reassembler.S; // stable ref - readonly, same object throughout
+  const accumulator_LL = reassembler.accumulator; // stable ref - readonly, same object throughout
 
 
   // Retry/Reconnect - LL state machine
   // - reconnect: for server overload/busy (429, 503, 502) and transient errors
   // - reattach: for network disconnects with uptream handles
-  const rsm = new AixStreamRetry(0, 0); // keep off: latent bugs - the status is read from error.status (a TRPCClientError has none), and an abort during the backoff ends 'failed', not 'aborted'
+  const rsm = new AixStreamRetry(0, 0); // keep off: client auto retry is not enabled (its policy is open, kb/modules/aix/AIX-TODO-errors.md)
 
   while (true) {
 
@@ -1123,8 +1149,9 @@ async function _aixChatGenerateContent_LL_unlocked(
       // synchronize any pending async tasks
       await reassembler.waitForWireComplete();
 
-      // a Stop during the drain makes the reassembler drop the rest of the backlog, the end particle included - route to catch as aborted
-      abortSignal.throwIfAborted();
+      // a Stop during the drain leaves the rest of the backlog unprocessed: with no end applied, a Stop, not a missing end
+      if (abortSignal.aborted && !reassembler.hasWireEnd)
+        reassembler.setClientAborted();
 
       break; // -> terminal: completed
 
@@ -1134,20 +1161,20 @@ async function _aixChatGenerateContent_LL_unlocked(
       sendContentUpdate?.stop?.();
 
       // drain in-flight processing before any terminal/retry decision (prevents ghost fragments from mid-await particles)
-      await reassembler.waitForWireComplete().catch(() => {/* processing errors are already handled internally */});
+      await reassembler.waitForWireComplete();
 
 
-      // classify error
-      const { errorType, errorMessage } = aixClassifyStreamingError(error, abortSignal.aborted, !!accumulator_LL.fragments.length);
-      const maybeErrorStatusCode = error?.status || error?.response?.status || undefined;
+      // classify error: the record that fails the generation, or null for the user's Stop
+      const issue = aixClassifyStreamingError(error, { aborted: abortSignal.aborted, path: aixAccess.clientSideFetch ? 'csf' : 'trpc' });
 
-      // client-side-retry decision - reattach handle from accumulator determines strategy (reattach vs reconnect)
-      const shallRetry = rsm.shallRetry(errorType, maybeErrorStatusCode, !!accumulator_LL.generator.upstreamHandle);
-      if (shallRetry) {
+      // client-side-retry decision - the record's policy decides, the reattach handle from the accumulator the strategy (reattach vs reconnect)
+      // after the verdict a throw says nothing about the generation (setClientExcepted logs it): no retry, which would wipe it
+      const shallRetry = issue && !reassembler.hasVerdict ? rsm.shallRetry(issue, !!accumulator_LL.generator.upstreamHandle) : false;
+      if (shallRetry && issue) {
 
         // notify UI of our ongoing retry attempt
         try {
-          await reassembler.setClientRetrying(shallRetry.strategy, errorMessage, shallRetry.attemptNumber, 0, shallRetry.delayMs, typeof maybeErrorStatusCode === 'number' ? maybeErrorStatusCode : undefined, errorType);
+          await reassembler.setClientRetrying(shallRetry.strategy, aixIssuePlainText(issue), shallRetry.attemptNumber, 0, shallRetry.delayMs, issue.httpStatus, issue.causeCode);
           await onGenerateContentUpdate?.(accumulator_LL, false);
         } catch (_) {
           // ignore notification errors
@@ -1158,23 +1185,23 @@ async function _aixChatGenerateContent_LL_unlocked(
         if (stepResult === 'completed')
           continue; // -> retry: loop
 
-        // user-aborted during retry backoff
-        // ...fall through to classify with the original error
+        // the user stopped during the backoff: a Stop, not the failure that was being retried
+        reassembler.setClientAborted();
+        break; // -> terminal: aborted
       }
 
-      // Terminal: not retryable, or user-aborted during retry backoff
-      if (errorType === 'client-aborted')
-        reassembler.setClientAborted();
-      else {
-        const errorHint: DMessageErrorPart['hint'] = `aix-${errorType}`; // MUST MATCH our `aixClassifyStreamingError` hints with 'aix-<type>' in DMessageErrorPart
-        reassembler.setClientExcepted(errorMessage, errorHint);
-      }
+      // Terminal: not retryable. A Stop after the wire end was applied leaves the end standing, as on the success path
+      if (!issue) {
+        if (!reassembler.hasWireEnd)
+          reassembler.setClientAborted();
+      } else
+        reassembler.setClientExcepted(issue);
       break; // -> terminal: failed or aborted
     }
   }
 
 
-  // Finalize - classify termination, append error fragments, compute outcome
+  // Finalize - the stored stop reason, a missing end's record, the outcome
   const llResult = reassembler.finalizeReassembly();
 
   // final update bypasses decimation entirely and contains complete content

@@ -16,7 +16,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import type { AixAPI_Access, AixAPI_Model, AixAPIChatGenerate_Request, AixTools_ToolDefinition, AixTools_ToolsPolicy, AixWire_Particles } from '~/modules/aix/server/api/aix.wiretypes';
-import type { IParticleTransmitter, ParticleCGDialectEndReason, ParticleServerLogLevel } from '~/modules/aix/server/dispatch/chatGenerate/parsers/IParticleTransmitter';
+import type { IParticleTransmitter, ParticleCGControlOp, ParticleCGDialectEndReason, ParticleDialectIssue, ParticleServerLogLevel } from '~/modules/aix/server/dispatch/chatGenerate/parsers/IParticleTransmitter';
 import type { ModelDescriptionSchema } from '~/modules/llms/server/llm.server.types';
 import { ChatGenerateDispatch, createChatGenerateDispatch } from '~/modules/aix/server/dispatch/chatGenerate/chatGenerate.dispatch';
 import { listModelsRunDispatch } from '~/modules/llms/server/listModels.dispatch';
@@ -471,7 +471,7 @@ type ErrorCategory =
 
 class SweepCollectorTransmitter implements IParticleTransmitter {
   text: string = '';
-  dialectIssue: string | null = null;
+  dialectIssue: string | null = null; // the first issue that failed the generation, or a filter stop: the probe failed
   tokenStopReason: AixWire_Particles.GCTokenStopReason | null = null;
   endReason: string | null = null;
 
@@ -494,8 +494,10 @@ class SweepCollectorTransmitter implements IParticleTransmitter {
     this.endReason = reason;
   }
 
-  setDialectTerminatingIssue(dialectText: string, _symbol: string | null, _serverLog: ParticleServerLogLevel): void {
-    this.dialectIssue = dialectText;
+  addDialectIssue(issue: ParticleDialectIssue, _serverLog?: ParticleServerLogLevel): void {
+    // the first issue that fails the generation: the probe failed (its words replace a bare filter stop reason)
+    if (issue.code !== 'service-tool' && issue.effect !== 'notice' && (this.dialectIssue === null || this.dialectIssue === this.tokenStopReason))
+      this.dialectIssue = issue.text || [issue.code ?? 'service-error', issue.causeCode, issue.detail].filter(Boolean).join(': ');
   }
 
   // Parts data - only collect text, everything else is a no-op
@@ -536,7 +538,7 @@ class SweepCollectorTransmitter implements IParticleTransmitter {
   appendUrlCitation(_title: string, _url: string, _citationNumber?: number, _startIndex?: number, _endIndex?: number, _textSnippet?: string, _pubTs?: number): void { /* no-op */ }
 
   // Special
-  sendCGControl(_cgCOp: AixWire_Particles.ChatControlOp, _flushQueue?: boolean): void { /* no-op */ }
+  sendCGControl(_cgCOp: ParticleCGControlOp, _flushQueue?: boolean): void { /* no-op */ }
   sendOperationState(_mot: 'search-web' | 'gen-image' | 'code-exec', _text: string, _opts?: any): void { /* no-op */ }
   sendSetVendorState(svs: any): void {
     // Capture Gemini thoughtSignature for round-trip tool continuity (see parser: sendSetVendorState({p:'svs', vendor:'gemini', state:{thoughtSignature}}))
@@ -548,7 +550,12 @@ class SweepCollectorTransmitter implements IParticleTransmitter {
   setModelName(_modelName: string): void { /* no-op */ }
   setProviderInfraLabel(_label: string): void { /* no-op */ }
   setUpstreamHandle(_handle: string, _type: string): void { /* no-op */ }
-  setTokenStopReason(reason: AixWire_Particles.GCTokenStopReason): void { this.tokenStopReason = reason; }
+  setTokenStopReason(reason: AixWire_Particles.GCTokenStopReason): void {
+    this.tokenStopReason = reason;
+    // a filter stop the parser has no words for is stated by the transmitter's end, which this collector has none of
+    if (reason.startsWith('filter-'))
+      this.dialectIssue ??= reason;
+  }
   updateMetrics(_update: Partial<AixWire_Particles.CGSelectMetrics>): void { /* no-op */ }
 }
 

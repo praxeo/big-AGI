@@ -13,11 +13,11 @@ import WarningRoundedIcon from '@mui/icons-material/WarningRounded';
 
 import { type DPricingChatGenerate, isLLMChatFree_cached, llmChatPricing_multipliedFromParams } from '~/common/stores/llms/llms.pricing';
 import type { ModelOptionsContext } from '~/common/layout/optima/store-layout-optima';
-import { DLLMId, DModelInterfaceV1, getLLMContextTokens, getLLMLabel, getLLMMaxOutputTokens, getLLMPubDate, isLLMVisible, LLM_IF_HOTFIX_NoStream, LLM_IF_HOTFIX_NoTemperature, LLM_IF_OAI_Reasoning } from '~/common/stores/llms/llms.types';
+import { DLLMId, DModelInterfaceV1, getLLMContextTokens, getLLMLabel, getLLMMaxOutputTokens, getLLMPubDate, isLLMVisible, LLM_IF_HOTFIX_NoStream, LLM_IF_NoTemperature, LLM_IF_OAI_Reasoning } from '~/common/stores/llms/llms.types';
 import { StarredState } from '~/common/components/StarIcons';
 import { FormLabelStart } from '~/common/components/forms/FormLabelStart';
 import { GoodModal } from '~/common/components/modals/GoodModal';
-import { getAllModelParameterValues, LLMImplicitParametersRuntimeFallback } from '~/common/stores/llms/llms.parameters';
+import { getAllModelParameterValues } from '~/common/stores/llms/llms.parameters';
 import { ModelDomainsList, ModelDomainsRegistry } from '~/common/stores/llms/model.domains.registry';
 import { TooltipOutlined } from '~/common/components/TooltipOutlined';
 import { llmsStoreActions } from '~/common/stores/llms/store-llms';
@@ -120,12 +120,10 @@ export function LLMOptionsModal(props: { id: DLLMId, context?: ModelOptionsConte
 
     const updates: Partial<typeof llm> = { interfaces: newInterfaces };
     switch (iface) {
-      case LLM_IF_HOTFIX_NoTemperature:
-        updates.initialParameters = {
-          ...llm.initialParameters,
-          llmTemperature: enable ? null
-            : LLMImplicitParametersRuntimeFallback.llmTemperature,
-        };
+      case LLM_IF_NoTemperature:
+        // null on a model that takes none; else the key is left out: not sent, and the vendor's default applies
+        const { llmTemperature: _dropped, ...otherInitialParameters } = llm.initialParameters;
+        updates.initialParameters = enable ? { ...otherInitialParameters, llmTemperature: null } : otherInitialParameters;
         const { llmTemperature: _, ...otherUserParameters } = { ...llm.userParameters };
         updates.userParameters = otherUserParameters;
         break;
@@ -461,8 +459,8 @@ export function LLMOptionsModal(props: { id: DLLMId, context?: ModelOptionsConte
           <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
             <Switch
               size='sm'
-              checked={!llm.interfaces.includes(LLM_IF_HOTFIX_NoTemperature)}
-              onChange={(e) => handleInterfaceToggle(LLM_IF_HOTFIX_NoTemperature, !e.target.checked)}
+              checked={!llm.interfaces.includes(LLM_IF_NoTemperature)}
+              onChange={(e) => handleInterfaceToggle(LLM_IF_NoTemperature, !e.target.checked)}
               endDecorator={<Typography level='body-sm'>🌡️ Temperature</Typography>}
             />
             <Switch

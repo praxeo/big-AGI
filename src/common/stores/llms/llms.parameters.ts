@@ -16,13 +16,22 @@
 import type { Immutable } from '~/common/types/immutable.types';
 
 /**
- * Implicit common parameters always supported by all models, not listed in parameterSpecs.
- * Must be preserved during model refresh operations.
+ * Implicit common parameters a user can set: always supported by all models, not listed in parameterSpecs.
+ * Must be preserved during model refresh operations - despite a refresh usually removing user-set values that are not in specs anymore.
+ */
+export const LLMImplicitParameterIds: readonly DModelParameterId[] = [
+  'llmResponseTokens',
+  'llmTemperature', // [2026-12-03, NoDefaultTemp]
+];
+
+/**
+ * What an implicit parameter resolves to when neither the model nor the user sets it.
+ * TODO: remove this, as in 2026 both Temperature and Response Tokens deafults are probably okay, no need to require a fallback
  */
 export const LLMImplicitParametersRuntimeFallback = {
   // llmRef: '' // disabled: we know this can't have a fallback value in the registry
   llmResponseTokens: 8192,
-  llmTemperature: 0.5,
+  // llmTemperature: none, // [2026-12-03, NoDefaultTemp] when unset it is not sent, and the vendor's default applies
   // llmTopP: 1.0,
 } as const satisfies DModelParameterValues;
 
@@ -108,10 +117,11 @@ export const DModelParameterRegistry = {
     type: 'float',
     description: 'Controls randomness in the output',
     range: [0.0, 2.0],
+    // null is stored with LLM_IF_NoTemperature: the interface is what locks the control and drops a value from the request
     nullable: {
-      meaning: 'Explicitly avoid sending temperature to upstream API',
+      meaning: 'The model takes no temperature: none is sent'
     },
-    // due to implicit, when undefined we apply the runtime fallback
+    // implicit, with no runtime fallback: when undefined it is not sent, and the vendor's default applies
   },
 
   // -- Extended parameters, specific to certain models/vendors --
@@ -305,6 +315,26 @@ export const DModelParameterRegistry = {
     description: 'Bedrock invocation API for this model',
     values: ['converse', 'invoke-anthropic', 'mantle', 'mantle-responses'],
     // undefined is not accepted when this parameter is used
+  }),
+
+
+  // DeepSeek-specific
+  // The web tools of the Messages wire, on deepseek-flash: one parameter per tool - kb/modules/LLM-deepseek-messages.md
+
+  llmVndDeepseekReadUrl: _enumDef({ // implies: LLM_IF_Tools_WebSearch
+    label: 'Read URL',
+    type: 'enum',
+    description: 'Read the pages linked in the message',
+    values: ['auto', 'off'],
+    // undefined means off (same as 'off')
+  }),
+
+  llmVndDeepseekWebSearch: _enumDef({ // implies: LLM_IF_Tools_WebSearch
+    label: 'Web Search',
+    type: 'enum',
+    description: 'Search the web and cite sources; with thinking on, search, open pages and check over several steps',
+    values: ['auto', 'off'],
+    // undefined means off (same as 'off')
   }),
 
 
@@ -679,22 +709,22 @@ export function duplicateDModelParameterValues(values: Immutable<DModelParameter
   return { ...values };
 }
 
-export function applyModelParameterSpecsInitialValues(destValues: DModelParameterValues, modelParameterSpecs: DModelParameterSpecAny[], overwriteExisting: boolean): void {
+export function applyModelParameterSpecsInitialValues(destValues: DModelParameterValues, modelParameterSpecs: DModelParameterSpecAny[], overwriteExisting: boolean = false): void {
   for (const parameterSpec of modelParameterSpecs) {
     const paramId = parameterSpec.paramId;
 
-    // skip if already present
-    // NOTE: for the currently only caller, the destValues already has llmRef, llmTemperature, llmResponseTokens
+    // skip if already present (default)
+    // NOTE: for the currently only caller, the destValues already has llmRef, llmResponseTokens, and a null llmTemperature when the model takes none
     if (!overwriteExisting && paramId in destValues)
       continue;
 
-    // 1. (if present) apply Spec.initialValue
+    // 1. (if present) apply the Spec instance's initialValue
     if (parameterSpec.initialValue !== undefined) {
       destValues[paramId] = parameterSpec.initialValue as DModelParameterValue<typeof paramId>;
       continue;
     }
 
-    // 2. (if present) apply Registry[paramId].writeFactoryValue
+    // 2. (if present) apply global Registry[paramId].writeFactoryValue
     const registryDef = DModelParameterRegistry[paramId];
     if (registryDef) {
       if ('writeFactoryValue' in registryDef && registryDef.writeFactoryValue !== undefined)

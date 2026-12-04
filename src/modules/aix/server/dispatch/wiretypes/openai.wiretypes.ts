@@ -518,7 +518,8 @@ export namespace OpenAIWire_API_Chat_Completions {
     // [Z.ai, 2025-xx] GLM thinking mode: type 'enabled' | 'disabled'
     // [DeepSeek, 2026-04-23] V4 thinking mode: same binary shape; depth is controlled via top-level `reasoning_effort`
     thinking: z.object({
-      type: z.enum(['enabled', 'disabled']),
+      type: z.enum(['enabled', 'disabled']).optional(), // [Z.ai] may be omitted when only clear_thinking is sent
+      clear_thinking: z.boolean().optional(), // [Z.ai] false: keep the reasoning_content sent back on earlier turns
     }).optional(),
 
     // [Alibaba, 2026-06-26] Qwen (and DashScope-hosted third-party) thinking toggle via compatible-mode; Qwen ignores `reasoning_effort`
@@ -1770,6 +1771,9 @@ export namespace OpenAIWire_API_Responses {
 
   /// Response
 
+  // the HTTP headers OpenAI copies into an in-band error object; any other shape is dropped, never a parse failure
+  const _errorHeaders_schema = z.record(z.string(), z.unknown()).nullish().catch(undefined);
+
 
   export type Response = z.infer<typeof Response_schema>;
   export const Response_schema = z.object({
@@ -1782,7 +1786,13 @@ export namespace OpenAIWire_API_Responses {
     incomplete_details: z.object({
       reason: z.union([z.enum(['max_output_tokens']), z.string()]),
     }).nullish(), // why the response is incomplete
-    error: z.object({ code: z.string(), message: z.string() }).nullish(), // (null)
+    error: z.object({ // every field tolerant: an odd value drops that field, never the vendor's error and the output beside it
+      code: z.string().nullish().catch(undefined), // 'unknown' when the preceding 'error' event had none
+      message: z.string().nullish().catch(undefined),
+      type: z.string().nullish().catch(undefined), // e.g. 'invalid_request_error', 'tokens'
+      param: z.string().nullish().catch(undefined),
+      headers: _errorHeaders_schema, // rate limits: 'retry-after', 'retry-after-ms'
+    }).nullish(), // (null)
 
     model: z.string(), // model used for the response
 
@@ -2161,6 +2171,7 @@ export namespace OpenAIWire_API_Responses {
       message: z.string().nullish(),
       code: z.number().or(z.string()).nullish(),
       param: z.string().nullish(),
+      headers: _errorHeaders_schema,
     }).nullish(),
   });
 
