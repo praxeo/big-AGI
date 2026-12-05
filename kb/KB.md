@@ -26,6 +26,9 @@ Architecture and system documentation is available in the `/kb/` knowledge base,
 #### News - What's New and the Docs Reader
 - **[NEWS.md](modules/NEWS.md)** - What's New (changelog, announcements), the per-user seen index, the build window, indicators, the docs reader and its search, the remote-feeds switch, the codeline seam, the dev rewind; open actions and the inventory of what it replaces
 
+#### T2I - Image Generation
+- **[T2I.md](modules/T2I.md)** - module layout and naming, engines (linked, own key), settings with Auto, the image protocol (server route or direct), saved data v4, gaps
+
 #### AIX - AI Communication Framework
 - **[AIX.md](modules/AIX.md)** - AIX streaming architecture documentation
 - **[aix/AIX-TODO-*.md](modules/aix/)** - planned AIX work, one input file per topic; [AIX-TODO-errors.md](modules/aix/AIX-TODO-errors.md): AIX issues as built (the `DAixIssue` record, the `aix-issue` particle, the `aix.issue` part), decisions, open list; [AIX-TODO-openai-context-compaction.md](modules/aix/AIX-TODO-openai-context-compaction.md): hosted-tool loops that outgrow the context window (#1211); [AIX-TODO-streaming-updates.md](modules/aix/AIX-TODO-streaming-updates.md): streaming updates and their decimation (#1255), the steps from one update per particle to one per drained backlog and one pacer for all streams
@@ -36,7 +39,7 @@ Architecture and system documentation is available in the `/kb/` knowledge base,
 - **[AIX-anthropic-code-execution.md](modules/AIX-anthropic-code-execution.md)** - Anthropic code execution: the three triggers + one container, the #1087 single-environment history, empirically-verified behavior (version-pin/400, coexist, container continuity), the shipped standalone Sandbox toggle + container decoupling, and the forward Sandbox/execution-environment direction
 
 #### CSF - Client-Side Fetch
-- **[CSF.md](systems/client-side-fetch.md)** - Direct browser-to-API communication for LLM requests
+- **[CSF.md](systems/client-side-fetch.md)** - Direct browser-to-API communication for chat, model listing, speech, transcription and images
 
 #### LLM - Language Model Metadata
 - **[LLM-editorial-control.md](modules/LLM-editorial-pubdate.md)** - Where we have editorial control over per-model metadata vs dynamic discovery; `pubDate` field semantics, propagation chain, resolution rules, per-vendor matrix

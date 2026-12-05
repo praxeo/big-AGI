@@ -7,19 +7,16 @@ import { addDBImageAsset, DBlobDBScopeId } from '~/common/stores/blob/dblobs-por
 import { nanoidToUuidV4 } from '~/common/util/idUtils';
 
 import type { CapabilityTextToImage, TextToImageProvider } from '~/common/components/useCapabilities';
-import type { DModelsServiceId } from '~/common/stores/llms/llms.service.types';
 import { convert_Base64WithMimeType_To_Blob } from '~/common/util/blobUtils';
 import { createDMessageDataRefDBlob, createZyncAssetReferenceContentFragment, DMessageContentFragment } from '~/common/stores/chat/chat.fragments';
 import { llmsStoreState, useModelsStore } from '~/common/stores/llms/store-llms';
 
 // IMPORTANT: Import TYPE (!)
-import type { T2iCreateImageOutput, T2iGenerateOptions } from './t2i.server';
-import type { DT2IEngineAny, DT2IEngineId } from './t2i.types';
-import { geminiGenerateImagesOrThrow } from './gemini/geminiGenerateImages';
-import { openAIGenerateImagesOrThrow } from './dalle/openaiGenerateImages';
-import { openRouterGenerateImagesOrThrow } from './openrouter/openrouterGenerateImages';
+import type { T2iCreateImageOutput } from './protocol/imageGenerate.wiretypes';
+import type { DT2IEngineAny, DT2IEngineId, T2iGenerateOptions } from './t2i.types';
 import { t2iAreCredentialsValid, t2iFindEngineById, useT2IStore } from './store-module-t2i';
-import { t2iEngineGeneratorName, t2iFindVendor } from './t2i.vendors-registry';
+import { t2iImageGenerateForEngine } from './t2i.client.imageGenerate';
+import { t2iEngineGeneratorName, t2iFindVendor } from './vendors/vendors.registry';
 
 
 // Capabilities API - used by Settings, and whomever wants to check if this is available
@@ -39,7 +36,7 @@ export function useCapabilityTextToImage(): CapabilityTextToImage {
     const activeProvider = _resolveActiveT2IProvider(activeEngineId, providers);
     const mayWork = providers.some(p => p.configured);
     const activeEngine = activeProvider ? engines[activeProvider.providerId] ?? null : null;
-    const mayEdit = !!activeEngine && ((activeEngine.vendorType === 'openai' && activeEngine.profile.dialect === 'dalle') /* every GPT Image model edits */ || activeEngine.vendorType === 'googleai');
+    const mayEdit = !!activeEngine && (activeEngine.vendorType === 't2i-openai' /* every GPT Image model edits */ || activeEngine.vendorType === 't2i-googleai');
     return {
       mayWork,
       mayEdit,
@@ -70,8 +67,10 @@ export function getActiveTextToImageProviderOrThrow() {
   const providers = _getTextToImageProviders(engines, servicesWithModels);
   const activeProvider = _resolveActiveT2IProvider(activeEngineId, providers);
 
-  if (!activeProvider || !activeProvider.configured)
+  if (!activeProvider)
     throw new Error('No Text-to-Image providers are configured');
+  if (!activeProvider.configured) // e.g. an engine just added, still without its key
+    throw new Error(`${activeProvider.label} is not ready: complete its setup, or pick another engine`);
 
   return activeProvider;
 }
@@ -97,34 +96,7 @@ export async function t2iGenerateImagesOrThrow(
   if (!engine)
     throw new Error('The selected image engine is no longer available');
 
-  // NOTE: service resolution is per-vendor-case on purpose - future engines
-  // (system-provided, api-key) generate without a linked LLM service
-  switch (engine.vendorType) {
-
-    case 'azure':
-    case 'localai':
-    case 'openai':
-      return await openAIGenerateImagesOrThrow(_engineServiceIdOrThrow(engine), engine.vendorType, engine.profile, prompt, aixInlineImageParts, count, options);
-
-    case 'openrouter':
-      if (aixInlineImageParts?.length)
-        throw new Error('Image transformation is not yet available with OpenRouter. Please use an OpenAI or Gemini service instead.');
-      return await openRouterGenerateImagesOrThrow(_engineServiceIdOrThrow(engine), engine.profile, prompt, count, options);
-
-    case 'googleai':
-      return await geminiGenerateImagesOrThrow(_engineServiceIdOrThrow(engine), engine.profile, prompt, aixInlineImageParts, count, options);
-
-    default:
-      const _exhaustiveCheck: never = engine;
-      throw new Error('Unknown T2I engine');
-  }
-}
-
-/** Service-backed engines: resolve the linked LLM service id for transport access. */
-function _engineServiceIdOrThrow(engine: DT2IEngineAny): DModelsServiceId {
-  if (engine.credentials.type !== 'llms-service' || !engine.credentials.serviceId)
-    throw new Error(`No Model service configured for ${engine.label}`);
-  return engine.credentials.serviceId;
+  return await t2iImageGenerateForEngine(engine, prompt, aixInlineImageParts, count, options);
 }
 
 /**
@@ -208,23 +180,20 @@ function _getTextToImageProviders(engines: Record<DT2IEngineId, DT2IEngineAny>, 
     if (engine.isDeleted) continue;
 
     const vendor = t2iFindVendor(engine.vendorType);
-    if (!vendor) {
-      console.error('Unknown T2I vendor', engine.vendorType);
-      continue;
-    }
+    if (!vendor) continue; // a vendor this build does not know (a newer build's engine): kept in the store, not listed
 
     const serviceId = engine.credentials.type === 'llms-service' ? engine.credentials.serviceId : undefined;
 
     providers.push({
       providerId: engine.engineId,
       modelServiceId: serviceId,
-      vendor: engine.vendorType,
+      vendor: vendor.llmVendorId,
       priority: vendor.priority,
       label: engine.label,
-      painter: t2iEngineGeneratorName(engine), // sync this with dMessageUtils.tsx
+      painter: t2iEngineGeneratorName(engine), // recognized by t2iIsPainterName
       description: vendor.description,
       // configured: credentials resolve AND the linked service has models loaded
-      configured: t2iAreCredentialsValid(engine.credentials) && (!serviceId || servicesWithModels.includes(serviceId)),
+      configured: t2iAreCredentialsValid(engine) && (!serviceId || servicesWithModels.includes(serviceId)),
     });
   }
 
@@ -245,7 +214,13 @@ function _resolveActiveT2IProvider(userSelectedId: string | null, prioritizedPro
     if (chosen) return chosen;
   }
 
-  // Auto-select: find highest priority configured provider (providers are already sorted),
-  // falling back to any provider so the configuration UI keeps a focus
+  return t2iAutoProvider(prioritizedProviders);
+}
+
+/**
+ * Auto: the highest priority configured provider (providers come sorted), falling back to any provider so the
+ * configuration UI keeps a focus.
+ */
+export function t2iAutoProvider(prioritizedProviders: TextToImageProvider[]): TextToImageProvider | null {
   return prioritizedProviders.find(p => p.configured) || prioritizedProviders[0] || null;
 }
