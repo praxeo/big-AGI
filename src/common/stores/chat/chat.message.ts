@@ -350,9 +350,8 @@ export function messageSetUserFlag(message: Pick<Immutable<DMessage>, 'userFlags
 /**
  * Rendering hint from raw fragments, not an authoritative AIX cursor: not all part endings are stored.
  *
- * Keep aligned with ContentReassembler's text-cursor handling: reasoning text and notices close it;
- * signatures, vendor state, citations and hosted-tool progress do not.
- * Redacted reasoning is treated as settled here despite the reassembler's open-text ordering issue.
+ * Keep aligned with ContentReassembler's text-cursor handling: reasoning (text, signatures, redacted data), notices and
+ * hosted-tool operations close it; vendor state and citations do not.
  */
 export function messageFragmentsInFluxId(fragments: Immutable<DMessageFragment[]>, pending: boolean): DMessageFragmentId | undefined {
   if (!pending) return undefined;
@@ -366,15 +365,12 @@ export function messageFragmentsInFluxId(fragments: Immutable<DMessageFragment[]
     const { part } = fragment;
     switch (part.pt) {
       case 'ma':
-        // Signature/vendor-state-only vehicles can follow text without closing its cursor.
-        if (!part.aText && !part.redactedData?.length && (part.textSignature !== undefined || fragment.vendorState))
-          continue;
         // Reasoning ends the preceding text's activity. Signed/redacted reasoning is itself settled.
         return part.textSignature !== undefined || part.redactedData?.length || fragment.vendorState || i !== fragments.length - 1
           ? undefined : fragment.fId;
       case 'ph':
-        // Notices and continuation checkpoints close text; hosted-tool progress does not.
-        if (part.pType === 'notice' || part.aixControl?.ctl === 'ac-info') return undefined;
+        // Notices, continuation checkpoints and hosted-tool operations close text.
+        if (part.pType === 'notice' || part.aixControl?.ctl === 'ac-info' || part.opLog?.length) return undefined;
         break;
       case 'annotations':
       case '_pt_sentinel':

@@ -19,6 +19,14 @@ const MODELS_REQUIRING_THOUGHT_SIGNATURE = [
   'gemini-3.1-flash-image',
 ] as const;
 
+// [Gemini, 2026-12-08] Models that refuse an output limit: Nano Banana 3 400s on maxOutputTokens ('max_output_tokens is not
+// supported for this model')
+const MODELS_WITHOUT_MAX_OUTPUT_TOKENS = ['gemini-nano-banana-3'] as const;
+
+// [Gemini, 2026-12-08] Models whose Google Search also searches images; any other 400s on it ('Image search as tool is not enabled'):
+// Nano Banana 3, 2.1 and 2 take it, Nano Banana Pro, 2 Lite and the chat models do not
+const MODELS_WITH_IMAGE_SEARCH = ['gemini-nano-banana-', 'gemini-3.1-flash-image'] as const;
+
 
 export function aixToGeminiGenerateContent(model: AixAPI_Model, _chatGenerate: AixAPIChatGenerate_Request, geminiSafetyThreshold: GeminiWire_Safety.HarmBlockThreshold, jsonOutput: boolean, _streaming: boolean): TRequest {
 
@@ -176,6 +184,8 @@ export function aixToGeminiGenerateContent(model: AixAPI_Model, _chatGenerate: A
   // [Gemini, 2025-03-14] Experimental Image generation: Request
   else if (model.acceptsOutputs.includes('image')) {
     payload.generationConfig!.responseModalities = noTextOutput ? ['IMAGE'] : ['TEXT', 'IMAGE'];
+    if (MODELS_WITHOUT_MAX_OUTPUT_TOKENS.some(m => model.id.includes(m)))
+      delete payload.generationConfig!.maxOutputTokens;
     // 2025-03-14: both APIs v1alpha and v1beta do not support specifying the resolution
     // payload.generationConfig!.mediaResolution = 'MEDIA_RESOLUTION_HIGH';
   }
@@ -223,7 +233,10 @@ export function aixToGeminiGenerateContent(model: AixAPI_Model, _chatGenerate: A
 
     // Build the Google Search tool configuration
     const googleSearchTool: NonNullable<TRequest['tools']>[number] = {
-      googleSearch: _buildGoogleSearchConfig(model.vndGeminiGoogleSearch),
+      googleSearch: {
+        ..._buildGoogleSearchConfig(model.vndGeminiGoogleSearch),
+        ...(MODELS_WITH_IMAGE_SEARCH.some(m => model.id.includes(m)) ? { searchTypes: { webSearch: {}, imageSearch: {} } } : {}),
+      },
     };
 
     // Add to tools array
@@ -378,6 +391,9 @@ function _toGeminiContents(chatSequence: AixMessages_ChatMessage[], apiRequiresS
     // but tool_invocation (FunctionCall/ExecutableCode) in 'model' Content. For model messages
     // that contain both (multi-turn tool loop), we emit separate Content objects at each role
     // boundary to preserve part ordering and thought signature positional context.
+    // [Gemini, 2026-12-08] An image of a model message that comes without a thought signature (made by another model, or its
+    // signature was left out by the request builder) also goes in 'user' Content, as a plain image input: in 'model' Content
+    // with the bypass signature, Nano Banana 2.1 and 2 Lite do not read it (0 image tokens) and Pro loses the picture.
     let currentRole: GeminiWire_Messages.Content['role'] = baseRole;
     let parts: GeminiWire_ContentParts.ContentPart[] = [];
 
@@ -396,8 +412,9 @@ function _toGeminiContents(chatSequence: AixMessages_ChatMessage[], apiRequiresS
     }
 
     for (const part of messageParts) {
-      // Determine the target Gemini role for this part: tool_response -> 'user', everything else -> baseRole
-      const partRole: GeminiWire_Messages.Content['role'] = (isModelMessage && part.pt === 'tool_response') ? 'user' : baseRole;
+      // Determine the target Gemini role for this part: tool_response and the model's unsigned images -> 'user', everything else -> baseRole
+      const isUnsignedModelImage = isModelMessage && part.pt === 'inline_image' && !part._vnd?.gemini?.thoughtSignature;
+      const partRole: GeminiWire_Messages.Content['role'] = (isModelMessage && (part.pt === 'tool_response' || isUnsignedModelImage)) ? 'user' : baseRole;
 
       // Flush on role boundary to preserve ordering
       if (partRole !== currentRole) {
@@ -419,7 +436,7 @@ function _toGeminiContents(chatSequence: AixMessages_ChatMessage[], apiRequiresS
         case 'inline_audio':
         case 'inline_image':
           parts.push(GeminiWire_ContentParts.InlineDataPart(part.mimeType, part.base64));
-          if (apiRequiresSignatures)
+          if (apiRequiresSignatures && !isUnsignedModelImage)
             partRequiresSignature = true;
           break;
 

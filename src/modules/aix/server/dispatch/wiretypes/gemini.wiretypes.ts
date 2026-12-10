@@ -246,6 +246,7 @@ export namespace GeminiWire_ContentParts {
     'URL_CONTEXT',
     'GOOGLE_MAPS',
     'FILE_SEARCH',
+    'MEDIA_PROCESSING', // [Gemini, 2026-12-08] Nano Banana 3: image steps (layers, SVG, cutouts) - no args, no response
   ]);
 
   /** [Gemini, 2026-03] Server-initiated tool invocation - shows what hosted tools are being called */
@@ -402,6 +403,11 @@ export namespace GeminiWire_ToolDeclarations {
   });
 
   const Tool_GoogleSearch_schema = z.object({
+    // [Gemini, 2026-12-08] Which searches may run; absent = web only. imageSearch 400s on the models without it ("Image search as tool is not enabled")
+    searchTypes: z.object({
+      webSearch: z.object({}).optional(),
+      imageSearch: z.object({}).optional(),
+    }).optional(),
     // Optional time range filter for Google Search results
     timeRangeFilter: z.object({
       /** Start time in ISO 8601 format (e.g., "2024-01-01T00:00:00Z") */
@@ -637,9 +643,11 @@ export namespace GeminiWire_API_Generate_Content {
     ]).optional(),
   });
 
-  /** [Gemini] Image generation: the API-wide sets (2026-10-06) - each model accepts a subset, see gemini.models.ts */
+  /** [Gemini] Image generation: the API-wide sets (2026-12-08) - each model accepts a subset, see gemini.models.ts */
   export const ImageAspectRatio_enum = z.enum(['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9', '1:4', '4:1', '1:8', '8:1']);
-  export const ImageSize_enum = z.enum(['1K', '2K', '4K']);
+  export const ImageSize_enum = z.enum(['1K', '2K', '4K', '8K']); // 8K: Nano Banana 3 only, sent by the upscale task alone. The API also takes '<width>x<height>' there - not modeled
+  /** [Gemini, 2026-12-08] Nano Banana 3 only, the others 400. The API also takes the lowercase names, and 'AUTO' (same as unset). */
+  export const ImageBackground_enum = z.enum(['TRANSPARENT', 'OPAQUE']);
 
   const GenerationConfig_schema = z.object({
     /**
@@ -702,11 +710,12 @@ export namespace GeminiWire_API_Generate_Content {
       aspectRatio: ImageAspectRatio_enum.optional(),
       /** [Gemini, 2025-11-20] Controls output resolution */
       imageSize: ImageSize_enum.optional(),
-      /** [Gemini, 2026-03] 4 new fields - Unused yet */
-      personGeneration: z.enum(['DONT_ALLOW', 'ALLOW_ADULT', 'ALLOW_ALL']).optional(),
-      prominentPeople: z.enum(['PROMINENT_PEOPLE_UNSPECIFIED', 'ALLOW_PROMINENT_PEOPLE', 'BLOCK_PROMINENT_PEOPLE']).optional(),
-      outputMimeType: z.string().optional(), // e.g. 'image/jpeg', 'image/png'
-      outputCompressionQuality: z.number().int().optional(), // JPEG compression quality, 0-100
+      /** [Gemini, 2026-12-08] TRANSPARENT returns an RGBA PNG; unset, an opaque image comes back as JPEG */
+      background: ImageBackground_enum.optional(),
+      /** [Gemini, 2026-12-08] Nano Banana 3 only. UPSCALE: image-only input, imageSize 2K/4K/8K. The API also has SVG_LAYERING, not sent. */
+      task: z.enum(['UPSCALE']).optional(),
+      // REMOVED: personGeneration, prominentPeople, outputMimeType, outputCompressionQuality - never sent, and v1beta has none of them
+      // ('Unknown name ... Cannot find field' on Nano Banana 3 and Pro, 2026-12-08); the output format is responseFormat.image.mimeType
     }).optional(),
 
     // Added on 2025-01-10 - Low-level - not requested/used yet but added
@@ -795,8 +804,9 @@ export namespace GeminiWire_API_Generate_Content {
   const groundingMetadata_Segment_schema = z.object({
     partIndex: z.number().int().optional(),
     startIndex: z.number().int().optional(),
-    endIndex: z.number().int(),
-    text: z.string(),
+    // [Gemini, 2026-12-09] a support of an empty text part arrives as `"segment": {}` (gemini-4-carbon with search): zero and empty values are left out
+    endIndex: z.number().int().optional(),
+    text: z.string().optional(),
   });
 
   const UrlRetrievalStatus_enum = z.enum([
@@ -820,22 +830,32 @@ export namespace GeminiWire_API_Generate_Content {
 
   const GroundingMetadata_schema = z.object({
     /** supporting references retrieved from specified grounding source */
-    groundingChunks: z.array(/*z.union([*/z.object({
+    groundingChunks: z.array(z.object({
       web: z.object({
         uri: z.string(),
         title: z.string(),
-      }),
+      }).optional(),
+      /** [Gemini, 2026-12-08] an image search result (googleSearch.searchTypes.imageSearch): the page it is on, and the image */
+      image: z.object({
+        sourceUri: z.string().optional(),
+        imageUri: z.string().optional(),
+        title: z.string().optional(), // comes with <b> tags
+        domain: z.string().optional(),
+      }).optional(),
     })).optional(),
 
     /** List of grounding support: segment + arrays of chunks + arrays of probabilities  */
     groundingSupports: z.array(z.object({
       groundingChunkIndices: z.array(z.number().int()), // citations associated with the claim, indices into ../groundingChunks[]
       confidenceScores: z.array(z.number()).optional(), // 0..1 - optional: not always returned by Gemini API
-      segment: groundingMetadata_Segment_schema,
+      segment: groundingMetadata_Segment_schema.optional(), // absent on the supports of image search results
     })).optional(),
 
     /** Web search queries for the following-up web search. */
     webSearchQueries: z.array(z.string()).optional(),
+
+    /** Image search queries (googleSearch.searchTypes.imageSearch). */
+    imageSearchQueries: z.array(z.string()).optional(),
 
     /** Optional. Google search entry for the following-up web searches. */
     searchEntryPoint: z.object({

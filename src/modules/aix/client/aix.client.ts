@@ -20,6 +20,7 @@ import { getAixInspectorEnabled } from '~/common/stores/store-ui';
 import { getLabsLosslessImages } from '~/common/stores/store-ux-labs';
 import { llmChatPricing_multipliedFromParams } from '~/common/stores/llms/llms.pricing';
 import { metricsStoreAddChatGenerate } from '~/common/stores/metrics/store-metrics';
+import { streamingUpdatePacer } from '~/common/util/updatePacer';
 import { stripUndefined } from '~/common/util/objectUtils';
 import { videoPlayObjectUrl } from '~/common/util/video/videoPlayManaged';
 import { wakeLockHold } from '~/common/util/screenWakeLock';
@@ -33,17 +34,22 @@ import { aixIssue, aixIssuePlainText } from '../shared/aix.issues';
 
 import { AixStreamRetry } from './aix.client.retry';
 import { ReassemblerParticleTransforms, ContentReassembler } from './ContentReassembler';
-import { aixCGR_ChatSequence_FromDMessagesOrThrow, aixCGR_FromSimpleText, aixCGR_SystemMessage_FromDMessageOrThrow, AixChatGenerate_TextMessages, clientHotFixGenerateRequest_ApplyAll } from './aix.client.chatGenerateRequest';
+import { type AixCGR_AssistantImages, aixCGR_ChatSequence_FromDMessagesOrThrow, aixCGR_FromSimpleText, aixCGR_SystemMessage_FromDMessageOrThrow, AixChatGenerate_TextMessages, clientHotFixGenerateRequest_ApplyAll } from './aix.client.chatGenerateRequest';
 import { aixClassifyStreamingError, AixIssueThrow } from './aix.client.errors';
 import { aixClientDebuggerGetRBO, getAixDebuggerNoStreaming } from './debugger/memstore-aix-client-debugger';
 import { createClientAnthropicFileInlineTransform } from './aix.client.transform-antFileInline';
-import { withDecimator } from './withDecimator';
 
 import { unslothToAixModel } from '~/modules/llms/vendors/openai/openai.unsloth'; // [praxeo fork]
 
 
 // configuration
 export const DEBUG_PARTICLES = false;
+
+
+/** A Gemini image model continues from its own latest image answer; any other model gets the assistant's images plain. */
+function _assistantImagesFor(llm: DLLM): AixCGR_AssistantImages {
+  return llm.vId === 'googleai' && llm.interfaces.includes(LLM_IF_Outputs_Image) ? 'gemini-latest-signed' : 'plain';
+}
 
 
 export function aixCreateChatGenerateContext(name: AixAPI_Context_ChatGenerate['name'], ref: string | '_DEV_'): AixAPI_Context_ChatGenerate {
@@ -233,7 +239,7 @@ export function aixDecorateModelFromGlobals(model: AixAPI_Model, decorations: {
 
 interface AixClientOptions {
   abortSignal: AbortSignal | 'NON_ABORTABLE'; // 'NON_ABORTABLE' is a special case for non-abortable operations
-  throttleParallelThreads?: number; // streaming updates: 0 sends every one, 1 paces them (15Hz desktop/12Hz mobile), 2+ slower by the square root - a caller that draws them takes this from aixThrottleUnits()
+  throttleParallelThreads?: number; // streaming updates: 0 sends every one, 1 or more paces them (updatePacer) - a caller that draws them takes this from aixThrottleUnits(). When paced, the update callback must apply its change before its first await: a paced update is not waited for, and the final one would overtake it
   llmResponseHint?: 'short'; // the caller expects a short reply (a title, a prompt): the text facade lowers a larger output budget
 
   // [Reattach] Internal hook - set by `aixReattachContent_DMessage_orThrow`. When present, seeds the LL
@@ -343,7 +349,7 @@ export async function aixChatGenerateContent_DMessage_FromConversation(
     // Aix ChatGenerate Request
     const aixChatContentGenerateRequest: AixAPIChatGenerate_Request = {
       systemMessage: await aixCGR_SystemMessage_FromDMessageOrThrow(chatSystemInstruction),
-      chatSequence: await aixCGR_ChatSequence_FromDMessagesOrThrow(chatHistoryWithoutSystemMessages),
+      chatSequence: await aixCGR_ChatSequence_FromDMessagesOrThrow(chatHistoryWithoutSystemMessages, _assistantImagesFor(findLLMOrThrow(llmId))),
       ...(clientOptions.tools?.length ? { tools: clientOptions.tools } : undefined),
       ...(clientOptions.toolsPolicy ? { toolsPolicy: clientOptions.toolsPolicy } : undefined),
     };
@@ -656,7 +662,7 @@ type _AixChatGenerateContent_DMessageGuts_WithOutcome = AixChatGenerateContent_D
  * @throws Error if the LLM is not found or other misconfigurations, but handles most other errors internally.
  *
  * Features:
- * - Throttling if requested (decimates the requests based on the square root of the number parallel hints)
+ * - Throttling if requested (the streaming updates take turns with those of the other generations, see updatePacer)
  * - computes the costs and metrics for the chat generation
  * - vendor-specific rate limit
  * - 'pendingIncomplete' logic
@@ -667,7 +673,7 @@ type _AixChatGenerateContent_DMessageGuts_WithOutcome = AixChatGenerateContent_D
  * @param aixContext - Information about how this chat generation is being used
  * @param aixStreaming - Caller's wire-streaming preference. Subject to override by model/hotfix constraints, or dispatch constraints
  * @param clientOptions - Client options for the operation
- * @param onStreamingUpdate - Optional callback for streaming updates
+ * @param onStreamingUpdate - Optional callback for streaming updates. Paced when clientOptions.throttleParallelThreads is set: see its rule
  *
  * @returns Promise<AixChatGenerateContent_DMessageGuts> - The final DMessage-compatible object
  */
@@ -766,19 +772,19 @@ export async function aixChatGenerateContent_DMessage_orThrow<TServiceSettings e
 
 
 /**
- * The reassembler's signal, routed to the caller. Content goes through the decimator. What comes before it (the model
- * name as reported, the resume handle, early metrics) goes directly, and only when it changed the generator: inside the
- * decimator it would set the hold, and the first content would wait for an interval behind it.
+ * The reassembler's signal, routed to the caller. Content goes through the pacer. What comes before it (the model name
+ * as reported, the resume handle, early metrics) goes directly, and only when it changed the generator: through the
+ * pacer it would take the stream's turn, and the first content would wait for an interval behind it.
  */
 export function _llRouteUpdates( // exported for its test
   callerGenerator: AixChatGenerateContent_LL['generator'], // what the caller has already
   sendDirect: (accumulator: AixChatGenerateContent_LL) => MaybePromise<void>,
-  sendDecimated: (accumulator: AixChatGenerateContent_LL) => MaybePromise<void>,
+  sendPaced: (accumulator: AixChatGenerateContent_LL) => MaybePromise<void>,
 ): (accumulator: AixChatGenerateContent_LL, contentStarted: boolean) => MaybePromise<void> {
   let sentGenerator = callerGenerator;
   return (accumulator, contentStarted) => {
-    // once started, route through the decimator
-    if (contentStarted) return sendDecimated(accumulator);
+    // once started, route through the pacer
+    if (contentStarted) return sendPaced(accumulator);
     if (accumulator.generator === sentGenerator) return; // nothing new for the caller: a heartbeat, a debug particle
     // before starting, route directly (resume handle, model name, early metrics, etc.)
     sentGenerator = accumulator.generator;
@@ -985,7 +991,7 @@ async function _aixChatGenerateContent_LL(...args: Parameters<typeof _aixChatGen
  * @param wireStreaming the effective wire-level streaming decision (already collapsed from caller preference + model/hotfix constraints); drives tRPC `streaming` field and downstream dispatch body shape
  * @param initialGenerator generator initial value, which will be updated for every new piece of information received
  * @param abortSignal allows the caller to stop the operation
- * @param throttleParallelThreads paces the streaming updates to the caller: 0 for every one, N for N views streaming side by side (withDecimator)
+ * @param throttleParallelThreads paces the streaming updates to the caller: 0 for every one, 1 or more for a turn among the generations that stream (updatePacer)
  *
  * The output is an accumulator object with the fragments and generator.
  *
@@ -1088,13 +1094,14 @@ async function _aixChatGenerateContent_LL_unlocked(
 
   while (true) {
 
-    // a fresh decimator per iteration: once disposed, it stays disposed
-    const onDecimatedContentUpdate = !onPartialContentUpdate ? undefined
-      : withDecimator(throttleParallelThreads ?? 0, 'aixChatGenerateContent', onPartialContentUpdate);
+    // paced, unless every update was asked for (0): this generation takes turns with the others that stream
+    // a fresh one per iteration: once disposed, it stays disposed
+    const onPacedContentUpdate = !onPartialContentUpdate || !throttleParallelThreads ? undefined
+      : streamingUpdatePacer.pace('aixChatGenerateContent', onPartialContentUpdate);
 
-    // important: update the callback as we recreate the decimator every time
-    reassembler.updateCallback = !onPartialContentUpdate || !onDecimatedContentUpdate ? undefined
-      : _llRouteUpdates(accumulator_LL.generator, onPartialContentUpdate, onDecimatedContentUpdate);
+    // important: update the callback as we recreate the paced update every time
+    reassembler.updateCallback = !onPartialContentUpdate ? undefined
+      : _llRouteUpdates(accumulator_LL.generator, onPartialContentUpdate, onPacedContentUpdate ?? onPartialContentUpdate);
 
     try {
 
@@ -1161,8 +1168,8 @@ async function _aixChatGenerateContent_LL_unlocked(
       // [CSF] generators end cleanly on abort (unlike tRPC which throws) - route to catch
       abortSignal.throwIfAborted();
 
-      // dispose of the decimator before the await, as we're done basically
-      onDecimatedContentUpdate?.dispose?.();
+      // dispose of the paced update before the await, as we're done basically
+      onPacedContentUpdate?.dispose();
 
       // synchronize any pending async tasks
       await reassembler.waitForWireComplete();
@@ -1175,8 +1182,8 @@ async function _aixChatGenerateContent_LL_unlocked(
 
     } catch (error: any) {
 
-      // dispose of the decimator, as we're into error handling mode now
-      onDecimatedContentUpdate?.dispose?.();
+      // dispose of the paced update, as we're into error handling mode now
+      onPacedContentUpdate?.dispose();
 
       // drain in-flight processing before any terminal/retry decision (prevents ghost fragments from mid-await particles)
       await reassembler.waitForWireComplete();
@@ -1222,7 +1229,7 @@ async function _aixChatGenerateContent_LL_unlocked(
   // Finalize - the stored stop reason, a missing end's record, the outcome
   const llResult = reassembler.finalizeReassembly();
 
-  // final update bypasses decimation entirely and contains complete content
+  // final update bypasses the pacer entirely and contains complete content
   await onGenerateContentUpdate?.(llResult, true /* only true here */);
 
   return llResult;

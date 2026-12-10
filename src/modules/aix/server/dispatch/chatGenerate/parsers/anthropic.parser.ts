@@ -19,21 +19,6 @@ const ANTHROPIC_DEBUG_EVENT_SEQUENCE = false; // true: shows the sequence of eve
 // NOTE: 2026-03-23: disabled, not useful any longer
 const ANTHROPIC_FIX_REUSED_BLOCK_INDEX = false; // [Anthropic, 2026-01-12] Block Start Index issue workaround
 
-/**
- * [Anthropic, Opus-4.6] First text packet is '\n\n' - elide it
- *
- * NOTE: disabled because the sequence seems:
- * {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}
- * {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"\\n\\n"}
- * {"type":"content_block_stop","index":0 }
- */
-const hotFixAntElideLeadingDoubleNewline = false;
-/**
- * This was needed because tools and text were too close together
- * FIXME: check if this is still needed with 4.6
- */
-const hotFixAntInjectToolsTextSpacer = true;
-
 
 /**
  * Anthropic Streaming Completions - Messages Architecture
@@ -110,16 +95,6 @@ export function createAnthropicMessageParser(thinkingOrigins?: () => AnthropicTh
   let messageStartTime: number | undefined = undefined;
   let chatInTokens: number | undefined = undefined;
   let lastUsage: Parameters<typeof _fromAnthropicUsage>[0] | undefined = undefined; // the request's final usage, for the pause divider
-  let needsTextSeparator = false; // insert text separator when text follows server tool
-
-  let elideFirstTextBlock = hotFixAntElideLeadingDoubleNewline;
-  const elisionCheck = (fullText: string) => {
-    if (!elideFirstTextBlock) return false;
-    elideFirstTextBlock = false;
-    if (fullText !== '\n\n') return false;
-    console.log('[DEV] Anthropic: 🔷 Eliding leading \\n\\n text block');
-    return true;
-  };
 
   return function(pt: IParticleTransmitter, eventData: string, eventName?: string, context?: ChatGenerateParseContext): void {
 
@@ -223,11 +198,7 @@ export function createAnthropicMessageParser(thinkingOrigins?: () => AnthropicTh
 
         switch (contentBlock.type) { // .content_block_start.type
           case 'text':
-            // Hotfix Opus-4.6: elide first text block if it's '\n\n'
-            if (elisionCheck(contentBlock.text)) break;
-            // add separator when text follows server tool execution
-            pt.appendText(!needsTextSeparator ? contentBlock.text : '\n\n' + contentBlock.text);
-            needsTextSeparator = false;
+            pt.appendText(contentBlock.text);
             // Note: In streaming mode, citations arrive via citations_delta events, not on content_block_start
             break;
 
@@ -308,10 +279,6 @@ export function createAnthropicMessageParser(thinkingOrigins?: () => AnthropicTh
             break;
         }
 
-        // set separator flag when server tools complete (text after tools needs visual separation)
-        if (contentBlock.type.includes('tool_use') || contentBlock.type.includes('tool_result'))
-          needsTextSeparator = hotFixAntInjectToolsTextSpacer;
-
         break;
       }
 
@@ -348,8 +315,6 @@ export function createAnthropicMessageParser(thinkingOrigins?: () => AnthropicTh
         switch (delta.type) {
           case 'text_delta':
             if (contentBlock.type === 'text') {
-              // Hotfix Opus-4.6: elide first text block if it's '\n\n'
-              if (elisionCheck(delta.text)) break;
               contentBlock.text += delta.text;
               pt.appendText(delta.text);
             } else
@@ -572,16 +537,6 @@ export function createAnthropicMessageParser(thinkingOrigins?: () => AnthropicTh
 
 export function createAnthropicMessageParserNS(thinkingOrigins?: () => AnthropicThinkingOrigins, plugin?: AnthropicParserPlugin): ChatGenerateParseFunction {
   const parserCreationTimestamp = Date.now();
-  let needsTextSeparator = false; // insert text separator when text follows server tool
-
-  let elideFirstTextBlock = hotFixAntElideLeadingDoubleNewline;
-  const elisionCheck = (fullText: string) => {
-    if (!elideFirstTextBlock) return false;
-    elideFirstTextBlock = false;
-    if (fullText !== '\n\n') return false;
-    console.log('[DEV] Anthropic: 🔷 Eliding leading \\n\\n text block');
-    return true;
-  };
 
   return function(pt: IParticleTransmitter, fullData: string /*, eventName?: string, context?: ChatGenerateParseContext */): void {
 
@@ -628,11 +583,7 @@ export function createAnthropicMessageParserNS(thinkingOrigins?: () => Anthropic
 
       switch (contentBlock.type) { // .content_block (non-streaming)
         case 'text':
-          // Hotfix Opus-4.6: elide first text block if it's '\n\n'
-          if (elisionCheck(contentBlock.text)) break;
-          // add separator when text follows server tool execution
-          pt.appendText(!needsTextSeparator ? contentBlock.text : '\n\n' + contentBlock.text);
-          needsTextSeparator = false;
+          pt.appendText(contentBlock.text);
           // Handle citations if present (non-streaming mode has all citations attached)
           if (contentBlock.citations && Array.isArray(contentBlock.citations)) {
             for (const citation of contentBlock.citations) {
@@ -717,10 +668,6 @@ export function createAnthropicMessageParserNS(thinkingOrigins?: () => Anthropic
           aixResilientUnknownValue('Anthropic-NS', 'contentBlockType', (contentBlock as any)?.type);
           break;
       }
-
-      // set separator flag when server tools complete (text after tools needs visual separation)
-      if (contentBlock.type.includes('tool_use') || contentBlock.type.includes('tool_result'))
-        needsTextSeparator = hotFixAntInjectToolsTextSpacer;
     }
 
     // -> Stats: timing always (measured locally); token/cache fields only when the usage block is present (#1149)

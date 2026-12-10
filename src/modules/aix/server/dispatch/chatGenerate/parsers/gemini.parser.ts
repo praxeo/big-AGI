@@ -15,6 +15,10 @@ import { geminiConvertPCM2WAV } from './gemini.audioutils';
 // configuration
 const COLLAPSE_EMPTY_TEXT_PARTS = true;
 const ENABLE_RECITATIONS_AS_CITATIONS = false;
+// [Gemini, 2026-12-08] A thought image is the draft of the image that follows, at the same size: sent when thoughts are
+// included (an effort is set) by Nano Banana 2.1, 2, 2 Lite and Pro, not by Nano Banana 3. It is reasoning, not content,
+// and reasoning here is text. Off: dropped. On: appended as content, and the chat shows every image twice
+const ENABLE_THOUGHT_IMAGES = false;
 const DEV_DEBUG_MISSING_IDS = Release.IsNodeDevBuild; // not in staging to reduce noise
 
 
@@ -205,6 +209,7 @@ export function createGeminiGenerateContentResponseParser(requestedModelName: st
           // <- InlineDataPart
           case 'inlineData' in mPart:
             if (!mPart.inlineData.data) break; // 0-byte code-execution file: no bytes to deliver
+            if (!ENABLE_THOUGHT_IMAGES && mPart.thought && mPart.inlineData.mimeType.startsWith('image/')) break; // a draft, not content
             // [Gemini, 2025-03-14] Experimental Image generation: Response
             if (mPart.inlineData.mimeType.startsWith('image/')) {
               pt.appendImageInline(
@@ -372,8 +377,13 @@ export function createGeminiGenerateContentResponseParser(requestedModelName: st
          * - follow up Google Search queries (.webSearchQueries)
          * - follow up Google Search queries (.webSearchQueries) for suggested refinements
          */
-        for (const { web } of candidate0.groundingMetadata.groundingChunks)
-          pt.appendUrlCitation(web.title, web.uri, _citationRefNumber(groundingRefNumbers, web.uri), undefined, undefined, undefined, undefined);
+        for (const { web, image } of candidate0.groundingMetadata.groundingChunks) {
+          if (web)
+            pt.appendUrlCitation(web.title, web.uri, _citationRefNumber(groundingRefNumbers, web.uri), undefined, undefined, undefined, undefined);
+          // [Gemini, 2026-12-08] an image search result cites the page the image is on
+          else if (image?.sourceUri)
+            pt.appendUrlCitation((image.title || image.domain || '').replace(/<\/?b>/g, ''), image.sourceUri, _citationRefNumber(groundingRefNumbers, image.sourceUri), undefined, undefined, undefined, undefined);
+        }
       }
 
       // -> Candidates[0] -> URL Context Metadata
@@ -553,7 +563,7 @@ function _geminiHarmProbabilitySortFunction(a: { probability: string }, b: { pro
 // Adding a value to _ServerToolType_enum in gemini.wiretypes.ts without updating this map is a compile error.
 
 type _GeminiServerToolConfig = {
-  mot: 'search-web' | 'code-exec',
+  mot: 'search-web' | 'gen-image' | 'code-exec',
   callLabel: string,
   doneLabel: string,
   parseArgs?: (args: unknown) => { text: string, iTexts?: string[] },
@@ -622,6 +632,11 @@ const _geminiServerToolConfigs: Record<GeminiWire_ContentParts.ServerToolType, _
     callLabel: 'Searching files...',
     doneLabel: 'File search completed',
     parseArgs: _geminiParseQueryArgs('Searching files...', 'Search query'),
+  },
+  'MEDIA_PROCESSING': {
+    mot: 'gen-image',
+    callLabel: 'Processing image...',
+    doneLabel: 'Image processed',
   },
 };
 

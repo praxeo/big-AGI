@@ -7,7 +7,7 @@ import { convert_Base64WithMimeType_To_Blob } from '~/common/util/blobUtils';
 import { create_CodeExecutionInvocation_ContentFragment, create_CodeExecutionResponse_ContentFragment, create_FunctionCallInvocation_ContentFragment, createAixIssueContentFragment, createAnnotationsVoidFragment, createDMessageDataRefDBlob, createDVoidWebCitation, createHostedResourceContentFragment, createModelAuxVoidFragment, createPlaceholderVoidFragment, createTextContentFragment, createZyncAssetReferenceContentFragment, DVoidModelAuxPart, DVoidPlaceholderMOp, isAixIssuePart, isContentFragment, isModelAuxPart, isTextContentFragment, isVoidAnnotationsFragment, isVoidFragment, isVoidPlaceholderFragment } from '~/common/stores/chat/chat.fragments';
 import { downloadBlob } from '~/common/util/downloadUtils';
 import { ellipsizeMiddle } from '~/common/util/textUtils';
-import { imageBlobTransform, PLATFORM_IMAGE_MIMETYPE } from '~/common/util/imageUtils';
+import { imageBlobTransform, imagePngBlobHasTransparency, PLATFORM_IMAGE_MIMETYPE } from '~/common/util/imageUtils';
 import { metricsChatGenerateLgToMd, metricsFinishChatGenerateLg, metricsPendChatGenerateLg } from '~/common/stores/metrics/metrics.chatgenerate';
 import { nanoidToUuidV4 } from '~/common/util/idUtils';
 
@@ -25,8 +25,11 @@ import { aixClassifyReassemblyError } from './aix.client.errors';
 const DEBUG_FLOW = false; // logs client-side checkpoint/retry/continuation flow control
 const GENERATED_IMAGES_CONVERT_TO_COMPRESSED = true; // converts PNG to WebP or JPEG to save IndexedDB space
 const GENERATED_IMAGES_COMPRESSION_QUALITY = 0.98;
+// a PNG that shows transparency is an asset, kept exact: lossless WebP (quality 1: a 1K image is 555-630 KB against 2 MB as received,
+// pixel-exact in Firefox 160 and Chrome 158) - or the PNG itself where the target is JPEG, which has no alpha (Safari)
+const GENERATED_IMAGES_KEEP_TRANSPARENT_EXACT = true;
 const ELLIPSIZE_DEV_ISSUE_MESSAGES = 4096; // for _appendWarnNotice
-const VP_PERSISTENCE_DELAY = 500; // persistence of vision for voidPlaceholders
+const VP_PERSISTENCE_DELAY = 300; // persistence of vision for voidPlaceholders: awaited in the particle chain, once per placeholder removed
 
 /** Placeholders the reassembler manages (progress, follow-ups, controls) - 'notice' placeholders are user-dismissed: never auto-removed or recycled */
 const _isTransientPlaceholder = (f: Parameters<typeof isVoidPlaceholderFragment>[0]) => isVoidPlaceholderFragment(f) && f.part.pType !== 'notice';
@@ -633,22 +636,18 @@ export class ContentReassembler {
       return;
     }
 
-    // if for some reason there's no ModelAuxVoidFragment, create one
+    // no ModelAuxVoidFragment to sign: create one - it ends the open text, as reasoning text does, so that text after it
+    // starts its own fragment after it instead of growing the one before
+    this.S._textFragmentIndex = null;
     const fragment = createModelAuxVoidFragment('reasoning', '', signature);
     this._pushFragment(fragment);
   }
 
   private onAddRedactedDataParcel({ _data }: Extract<AixWire_Particles.PartParticleOp, { p: 'trr_' }>): void {
 
-    // add to existing ModelAuxVoidFragment if possible
-    const currentFragment = this.S.fragments[this.S.fragments.length - 1];
-    if (currentFragment && isVoidFragment(currentFragment) && isModelAuxPart(currentFragment.part)) {
-      const appendedPart = { ...currentFragment.part, redactedData: [...(currentFragment.part.redactedData || []), _data] } satisfies DVoidModelAuxPart;
-      this._replaceFragmentAt(this.S.fragments.length - 1, { ...currentFragment, part: appendedPart });
-      return;
-    }
-
-    // create a new ModelAuxVoidFragment for redacted thinking
+    // one ModelAuxVoidFragment per redacted block, as the vendor sent it: never appended to the reasoning before it, so
+    // a stored fragment is one vendor block. It ends the open text, as reasoning text does
+    this.S._textFragmentIndex = null;
     const fragment = createModelAuxVoidFragment('reasoning', '', undefined, [_data]);
     this._pushFragment(fragment);
   }
@@ -800,10 +799,12 @@ export class ContentReassembler {
       let inputImage = await convert_Base64WithMimeType_To_Blob(inputBase64, inputType, 'ContentReassembler.onAppendInlineImage');
 
       // perform resize/type conversion if desired, and find the image dimensions
-      const shallConvert = GENERATED_IMAGES_CONVERT_TO_COMPRESSED && !this.skipImageCompression && !hintSkipResize && inputType === 'image/png';
+      const isTransparent = GENERATED_IMAGES_KEEP_TRANSPARENT_EXACT && inputType === 'image/png' && await imagePngBlobHasTransparency(inputImage);
+      const shallConvert = GENERATED_IMAGES_CONVERT_TO_COMPRESSED && !this.skipImageCompression && !hintSkipResize && inputType === 'image/png'
+        && !(isTransparent && PLATFORM_IMAGE_MIMETYPE === 'image/jpeg');
       const { blob: imageBlob, height: imageHeight, width: imageWidth } = await imageBlobTransform(inputImage, {
         convertToMimeType: shallConvert ? PLATFORM_IMAGE_MIMETYPE : undefined,
-        convertToLossyQuality: GENERATED_IMAGES_COMPRESSION_QUALITY,
+        convertToLossyQuality: isTransparent ? 1 : GENERATED_IMAGES_COMPRESSION_QUALITY,
         throwOnTypeConversionError: true,
         debugConversionLabel: `ContentReassembler(ii)`,
       });
@@ -973,6 +974,10 @@ export class ContentReassembler {
 
     // This operation does not require removal of existing VoidPlaceholder fragments, as it recycles the last one if any
 
+    // A hosted operation ends the open text unit: text after it is the vendor's next text unit, so it starts its own
+    // fragment - render places the gap between the two, and a replay keeps the vendor's text boundaries
+    this.S._textFragmentIndex = null;
+
     // destructure
     const { text, mot, opId, state, parentOpId, iTexts, oTexts } = os;
 
@@ -1010,10 +1015,6 @@ export class ContentReassembler {
 
       // New placeholder with initial opLog entry (root level = 0)
       this._pushFragment(createPlaceholderVoidFragment(text, undefined, undefined, [newEntry]));
-
-      // Placeholders don't affect text fragment indexing (push to end doesn't shift existing indices)
-      // NOTE: we could have placeholders breaking text accumulation into new fragments with `this.S._textFragmentIndex = null;`, however
-      // since placeholders are used a lot with hosted tool calls, this could lead to way too many fragments being created
       return;
     }
 
