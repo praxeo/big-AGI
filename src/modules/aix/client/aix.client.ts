@@ -40,6 +40,7 @@ import { aixClientDebuggerGetRBO, getAixDebuggerNoStreaming } from './debugger/m
 import { createClientAnthropicFileInlineTransform } from './aix.client.transform-antFileInline';
 
 import { unslothToAixModel } from '~/modules/llms/vendors/openai/openai.unsloth'; // [praxeo fork]
+import { strataToAixModel } from '~/modules/llms/vendors/openai/openai.strata'; // [praxeo fork]
 
 
 // configuration
@@ -197,6 +198,7 @@ export function aixCreateModelFromLLMParameters(
 
     // [praxeo fork] Unsloth (local server)
     ...unslothToAixModel(llmParameters),
+    ...strataToAixModel(llmParameters), // [praxeo fork] Strata (local server)
 
     // xAI
     ...(llmVndXaiCodeExecution === 'auto' ? { vndXaiCodeExecution: llmVndXaiCodeExecution } : {}),
