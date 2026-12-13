@@ -9,7 +9,7 @@ import { aixIssueCodeShaped } from '../../../../shared/aix.issues';
 import type { GeminiWire_ContentParts } from '../../wiretypes/gemini.wiretypes';
 import { GeminiWire_API_Generate_Content, GeminiWire_Safety } from '../../wiretypes/gemini.wiretypes';
 
-import { geminiConvertPCM2WAV } from './gemini.audioutils';
+import { geminiAudioToPlayable } from './gemini.audioutils';
 
 
 // configuration
@@ -221,11 +221,11 @@ export function createGeminiGenerateContentResponseParser(requestedModelName: st
               );
             } else if (mPart.inlineData.mimeType.startsWith('audio/')) {
               try {
-                // Convert the API response from PCM to WAV: {
+                // Raw PCM is wrapped as WAV, a container is stored as sent (the speech models answer audio/wav): {
                 //   "mimeType": "audio/L16;codec=pcm;rate=24000",
                 //   "data": "7P/z/wQACg...==" (57,024 bytes)
                 // }
-                const convertedAudio = geminiConvertPCM2WAV(mPart.inlineData.mimeType, mPart.inlineData.data);
+                const convertedAudio = geminiAudioToPlayable(mPart.inlineData.mimeType, mPart.inlineData.data);
                 pt.appendAudioInline(
                   convertedAudio.mimeType,
                   convertedAudio.base64Data,
@@ -260,11 +260,16 @@ export function createGeminiGenerateContentResponseParser(requestedModelName: st
             if (DEV_DEBUG_MISSING_IDS && !fcId)
               console.log('[DEV] Gemini functionCall missing id for:', fcName);
 
-            // Validate the function call arguments - we expect a JSON object, not just any JSON value
-            if (!fcArgs || typeof fcArgs !== 'object')
-              console.warn(`[Gemini] Invalid function call arguments: ${JSON.stringify(fcArgs)} for ${fcName}`);
-            else
-              pt.startFunctionCallInvocation(fcId ?? null, fcName, 'json_object', fcArgs);
+            // The arguments are a JSON object. None at all is a call without arguments: the wire leaves empty values out
+            if (fcArgs === undefined || fcArgs === null)
+              fcArgs = {};
+            // Any other JSON value is not a call that can be made: skipped whole, signature included, which without its
+            // call would be stored on the fragment before it
+            if (typeof fcArgs !== 'object') {
+              aixResilientUnknownValue('Gemini', 'functionCallArgs', { name: fcName, args: fcArgs });
+              continue;
+            }
+            pt.startFunctionCallInvocation(fcId ?? null, fcName, 'json_object', fcArgs);
             pt.endMessagePart();
             break;
 

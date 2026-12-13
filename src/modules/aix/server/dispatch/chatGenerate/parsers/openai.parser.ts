@@ -272,11 +272,16 @@ export function createOpenAIChatCompletionsChunkParser(ortFetchCountable = false
       if (!hasStreamedOutput && Object.entries(delta).some(([key, value]) => key !== 'role' && value !== null && value !== '' && !(Array.isArray(value) && !value.length)))
         hasStreamedOutput = true;
 
+      // An empty text or reasoning delta carries no bytes and sends no particle. Vendors send them anywhere: between a
+      // tool call and its argument chunks (Alibaba qwen, Baseten and Fireworks GLM) a particle would close the call and
+      // lose its arguments; after the calls (DeepSeek, OpenRouter) it would open an empty text part
+
       // delta: Reasoning Content [Deepseek, 2025-01-20]
       let deltaHasReasoning = false;
       if (typeof delta.reasoning_content === 'string' && (delta.reasoning_content || !delta.content)) {
 
-        pt.appendReasoningText(delta.reasoning_content);
+        if (delta.reasoning_content)
+          pt.appendReasoningText(delta.reasoning_content);
         deltaHasReasoning = true;
 
       }
@@ -319,13 +324,12 @@ export function createOpenAIChatCompletionsChunkParser(ortFetchCountable = false
       }
 
       // delta: Text
-      if (typeof delta.content === 'string' &&
-        (!deltaHasReasoning || delta.content) && // suppress if reasoning and empty
-        (!stopIssueStated || delta.content) // [OpenRouter] the usage chunk repeats the finish with an empty content: after the finish's issue it would open an empty text part
-      ) {
+      if (typeof delta.content === 'string') {
 
-        accumulator.content = (accumulator.content || '') + delta.content;
-        pt.appendAutoText_weak(delta.content);
+        if (delta.content) {
+          accumulator.content = (accumulator.content || '') + delta.content;
+          pt.appendAutoText_weak(delta.content);
+        }
 
       }
 
@@ -345,8 +349,10 @@ export function createOpenAIChatCompletionsChunkParser(ortFetchCountable = false
           }
           // [Mistral, 2026-11-17]
           else if (contentBlock.type === 'text' && typeof contentBlock.text === 'string') {
-            accumulator.content = (accumulator.content || '') + contentBlock.text;
-            pt.appendAutoText_weak(contentBlock.text);
+            if (contentBlock.text) {
+              accumulator.content = (accumulator.content || '') + contentBlock.text;
+              pt.appendAutoText_weak(contentBlock.text);
+            }
           } else {
             // Handle other content types if necessary
             console.log('AIX: OpenAI-dispatch: unexpected content block type from Mistral:', contentBlock);
@@ -402,10 +408,10 @@ export function createOpenAIChatCompletionsChunkParser(ortFetchCountable = false
       if (delta.annotations !== undefined) {
 
         if (Array.isArray(delta.annotations)) {
-          for (const { type: annotationType, url_citation: urlCitation } of delta.annotations) {
-            if (annotationType !== 'url_citation')
-              throw new Error(`unexpected annotation type: ${annotationType}`);
-            pt.appendUrlCitation(urlCitation.title, urlCitation.url, undefined, urlCitation.start_index, urlCitation.end_index, undefined, undefined);
+          for (const annotation of delta.annotations) {
+            if (!annotation) continue; // not a url citation
+            const urlCitation = annotation.url_citation;
+            pt.appendUrlCitation(urlCitation.title || urlCitation.url, urlCitation.url, undefined, urlCitation.start_index, urlCitation.end_index, undefined, undefined);
           }
         } else {
           // we don't abort for this issue - for our users
@@ -630,10 +636,10 @@ export function createOpenAIChatCompletionsParserNS(ortFetchCountable = false): 
       if (message.annotations !== undefined) {
 
         if (Array.isArray(message.annotations)) {
-          for (const { type: annotationType, url_citation: urlCitation } of message.annotations) {
-            if (annotationType !== 'url_citation')
-              throw new Error(`unexpected annotation type: ${annotationType}`);
-            pt.appendUrlCitation(urlCitation.title, urlCitation.url, undefined, urlCitation.start_index, urlCitation.end_index, undefined, undefined);
+          for (const annotation of message.annotations) {
+            if (!annotation) continue; // not a url citation
+            const urlCitation = annotation.url_citation;
+            pt.appendUrlCitation(urlCitation.title || urlCitation.url, urlCitation.url, undefined, urlCitation.start_index, urlCitation.end_index, undefined, undefined);
           }
         } else {
           // we don't abort for this issue
