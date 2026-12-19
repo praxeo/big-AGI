@@ -70,6 +70,15 @@ const RETRY_PROFILES = {
     maxAttempts: 4,      // 4 attempts total: immediate, then retry at ~2s, ~4s, ~8s (~14s budget)
     calm: true,
   },
+  // [OpenRouter] 402 'openrouter_in_flight_budget': the credits are held by the account's other requests in flight
+  inFlightBudget: {
+    label: 'Credits held by other requests',
+    baseDelayMs: 5000,
+    maxDelayMs: 10000,
+    jitterFactor: 0.25,
+    maxAttempts: 3,      // 3 attempts total: immediate, then retry at ~5s, ~10s (~15s budget)
+    calm: true,
+  },
 } as const satisfies Record<string, RetryProfile>;
 
 /**
@@ -131,6 +140,7 @@ const _429_RETRY_DENY_CODES: readonly string[] = [
   'credit_balance_exhausted',            // [OpenAI] no prepaid credits remaining
   'organization_spend_limit_exceeded',   // [OpenAI] org monthly spend limit
   'project_spend_limit_exceeded',        // [OpenAI] project monthly spend limit
+  'api_key_spend_limit_exceeded',        // [OpenAI] API key spend limit
   'organization_usage_limit_exceeded',   // [OpenAI] OpenAI-assigned monthly usage limit
   'enforced_spend_limit_reached',        // [Anthropic] usage tier monthly spend cap
 ];
@@ -143,6 +153,9 @@ function _selectRetryProfile_fromTRPCFetcherError(error: TRPCFetcherError): Retr
     return RETRY_PROFILES.network; // DNS, TCP, timeouts, ... doesn't connect
 
   if (error.category === 'http' && error.httpStatus) {
+    if (error.httpErrorCode === 'openrouter_in_flight_budget')
+      return RETRY_PROFILES.inFlightBudget; // a 402 that clears by itself; every other 402 is not retried
+
     // 429 Too Many Requests: distinguish quota errors (don't retry) from rate limits (retry)
     if (error.httpStatus === 429) {
       // Denylist by upstream code: permanent conditions the message wording does not reveal
@@ -294,7 +307,7 @@ export async function fetchWithAbortableConnectionRetry<T>(operationFn: () => Pr
 
       // The upstream's own wait (Retry-After) beats our schedule: a retry before it fails, and failed requests can count
       // against the limit. Past this loop's budget it is not worth holding the user: the upstream message says when to come back.
-      const retryAfterMs = error.httpRetryAfterMs;
+      const retryAfterMs = rp === RETRY_PROFILES.inFlightBudget ? undefined : error.httpRetryAfterMs; // [OpenRouter] a fixed 120s, not when credits free up
       if (retryAfterMs !== undefined && waitedMs + retryAfterMs > RETRY_AFTER_BUDGET_MS) {
         if (AIX_DEBUG_SERVER_RETRY)
           console.log(`[fetchers.retrier] ❌ Not retrying: upstream asks to wait ${Math.round(retryAfterMs / 1000)}s (waited ${Math.round(waitedMs / 1000)}s so far)`);

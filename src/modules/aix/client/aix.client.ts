@@ -8,11 +8,12 @@ import type { MaybePromise } from '~/common/types/useful.types';
 import { AIVndAntInlineFilesPolicy, getVndAntInlineFiles, getVndGeminiVertexLinks } from '~/common/stores/store-ai';
 import { AudioPlayer } from '~/common/util/audio/AudioPlayer';
 import { DLLM, DLLMId, LLM_IF_GEM_Interactions, LLM_IF_NoTemperature, LLM_IF_OAI_Responses, LLM_IF_Outputs_Audio, LLM_IF_Outputs_Image, LLM_IF_Outputs_NoText } from '~/common/stores/llms/llms.types';
-import { DMessage, DMessageGenerator, createGeneratorAIX_AutoLabel } from '~/common/stores/chat/chat.message';
+import { DMessage, DMessageGenerator, DMessageId, createGeneratorAIX_AutoLabel } from '~/common/stores/chat/chat.message';
 import { type DMessageTerminalOutcome, messageTerminalOutcome } from '~/common/stores/chat/chat.message.outcome';
 import { DMetricsChatGenerate_Lg, DMetricsChatGenerate_Md, metricsChatGenerateLgToMd, metricsComputeChatGenerateCostsMd, } from '~/common/stores/metrics/metrics.chatgenerate';
 import { DModelParameterValues, getAllModelParameterValues } from '~/common/stores/llms/llms.parameters';
 import { apiAsync, apiStream } from '~/common/util/trpc.client';
+import { applyAIBlockPoliciesToMessages } from '~/common/stores/chat/apply/history.apply.ai-block-policies';
 import { createAixIssueContentFragment, DMessageContentFragment, DMessageVoidFragment, fragmentFailureText } from '~/common/stores/chat/chat.fragments';
 import { findLLMOrThrow } from '~/common/stores/llms/store-llms';
 import type { AIVndOaiBeamSandboxPolicy } from '~/common/stores/store-ai';
@@ -30,7 +31,7 @@ import { webGeolocationCached } from '~/common/util/webGeolocationUtils';
 // NOTE: pay particular attention to the "import type", as this is importing from the server-side Zod definitions
 import type { AixAPI_Access, AixAPI_ConnectionOptions_ChatGenerate, AixAPI_Context_ChatGenerate, AixAPI_Model, AixAPIChatGenerate_Request, AixTools_ToolDefinition, AixTools_ToolsPolicy } from '../server/api/aix.wiretypes';
 
-import { aixIssue, aixIssuePlainText } from '../shared/aix.issues';
+import { aixIssue, aixIssueFails, aixIssuePlainText } from '../shared/aix.issues';
 
 import { AixStreamRetry } from './aix.client.retry';
 import { ReassemblerParticleTransforms, ContentReassembler } from './ContentReassembler';
@@ -95,7 +96,7 @@ export function aixCreateModelFromLLMParameters(
     llmVndDeepseekReadUrl, llmVndDeepseekWebSearch,
     llmVndGeminiAgentViz, llmVndGeminiAspectRatio, llmVndGeminiImageSize, llmVndGeminiCodeExecution, llmVndGeminiComputerUse, llmVndGeminiGoogleSearch, llmVndGeminiMediaResolution, llmVndGeminiThinkingBudget, llmVndGeminiUrlContext,
     // llmVndMoonshotWebSearch,
-    llmVndOaiReasoningMode, llmVndOaiRestoreMarkdown, llmVndOaiServiceTier, llmVndOaiVerbosity, llmVndOaiWebSearchContext, llmVndOaiWebSearchGeolocation, llmVndOaiImageGeneration, llmVndOaiCodeInterpreter,
+    llmVndOaiPersistent, llmVndOaiReasoningMode, llmVndOaiRestoreMarkdown, llmVndOaiServiceTier, llmVndOaiVerbosity, llmVndOaiWebSearchContext, llmVndOaiWebSearchGeolocation, llmVndOaiImageGeneration, llmVndOaiCodeInterpreter,
     llmVndOrtWebFetch, llmVndOrtWebSearch, llmVndOrtWebToolsAdvanced,
     llmVndPerplexityDateFilter, llmVndPerplexitySearchMode,
     llmVndXaiCodeExecution, llmVndXaiSearchInterval, llmVndXaiWebSearch, llmVndXaiXSearch, llmVndXaiXSearchHandles,
@@ -145,7 +146,8 @@ export function aixCreateModelFromLLMParameters(
     userGeolocation: userGeolocation, // strippable (likely)
 
     // Cross-provider unified options
-    reasoningEffort: llmVndAntEffort ?? llmVndGemEffort ?? llmVndOaiEffort ?? llmVndMiscEffort, // strippable
+    // [OpenAI] persistent reasoning takes the place of the effort level: the two are exclusive on the wire
+    reasoningEffort: llmVndOaiPersistent ? undefined : llmVndAntEffort ?? llmVndGemEffort ?? llmVndOaiEffort ?? llmVndMiscEffort, // strippable
 
     // Anthropic - (vndAntContainerId, vndAntTransformInlineFiles are set in the decorate function)
     ...(llmVndAntThinkingBudget !== undefined ? { vndAntThinkingBudget: llmVndAntThinkingBudget === -1 ? 'adaptive' as const : llmVndAntThinkingBudget } : {}),
@@ -179,6 +181,7 @@ export function aixCreateModelFromLLMParameters(
     // ...(llmVndMoonshotWebSearch === 'auto' ? { vndMoonshotWebSearch: 'auto' } : {}),
 
     // OpenAI
+    ...(llmVndOaiPersistent ? { vndOaiPersistent: llmVndOaiPersistent } : {}),
     ...(llmVndOaiReasoningMode ? { vndOaiReasoningMode: llmVndOaiReasoningMode } : {}),
     ...(llmVndOaiServiceTier ? { vndOaiServiceTier: llmVndOaiServiceTier } : {}),
     ...(llmVndOaiResponsesAPI ? { vndOaiResponsesAPI: true } : {}),
@@ -212,6 +215,8 @@ export function aixDecorateModelFromGlobals(model: AixAPI_Model, decorations: {
   vndAntContainerId?: string;
   // [OpenAI Responses Container] Code-interpreter container from a prior turn (caller is responsible for expiry checks)
   vndOaiContainerId?: string;
+  // [OpenAI Persistent Reasoning] The history's first reasoning deadline: applied only to a persistent request
+  vndOaiPersistentDeadlineItem?: AixAPI_Model['vndOaiPersistentDeadlineItem'];
   // [Anthropic File Inlining] Global user policy; 'off' means don't decorate (caller can pass it raw)
   vndAntTransformInlineFiles?: AIVndAntInlineFilesPolicy;
   // [Gemini Interactions] Session/sandbox env ID from a prior turn (no expiry gate on the wire today)
@@ -225,6 +230,11 @@ export function aixDecorateModelFromGlobals(model: AixAPI_Model, decorations: {
   // [OpenAI Responses Container] Inject session container from a prior turn (ignored by non-Responses adapters)
   if (decorations.vndOaiContainerId)
     model.vndOaiContainerId = decorations.vndOaiContainerId;
+
+  // [OpenAI Persistent Reasoning] The mode's marker goes back only while the request is in the mode: any other request
+  // must omit it (with it the API demands persistent reasoning again, on every model)
+  if (decorations.vndOaiPersistentDeadlineItem && model.vndOaiPersistent)
+    model.vndOaiPersistentDeadlineItem = decorations.vndOaiPersistentDeadlineItem;
 
   // [Anthropic File Inlining] Apply only when not 'off' - the wire enum doesn't include 'off'
   if (decorations.vndAntTransformInlineFiles && decorations.vndAntTransformInlineFiles !== 'off')
@@ -255,6 +265,7 @@ interface AixClientOptions {
   antContainerId?: string;            // [Anthropic Container] Container ID from a prior turn (caller checks expiry before setting)
   oaiContainerId?: string;            // [OpenAI Responses Container] Code-interpreter container from a prior turn (caller checks expiry before setting)
   oaiContainerShare?: AIVndOaiBeamSandboxPolicy; // [OpenAI Responses Container] parallel callers (Beam): which requests reuse the history's container; omitted = 'all'
+  oaiPersistentDeadlineItem?: AixAPI_Model['vndOaiPersistentDeadlineItem']; // [OpenAI Persistent Reasoning] the history's first reasoning deadline (filled from the history)
   gemEnvironmentId?: string;                  // [Gemini Interactions] Session/sandbox env id from a prior turn (today: Antigravity; no expiry on the wire; best-effort - no auto-fallback if upstream rejects)
 
   // Client-side tools (e.g., persona memory update)
@@ -330,7 +341,10 @@ export async function aixChatGenerateContent_DMessage_FromConversation(
   aixContextName: AixAPI_Context_ChatGenerate['name'],
   aixContextRef: AixAPI_Context_ChatGenerate['ref'],
   // others
-  clientOptions: AixClientOptions,
+  clientOptions: AixClientOptions & {
+    // [AI Content Policy] message IDs to exempt from the global send-time block policy applied below
+    aiContentPolicyExcludeIds?: ReadonlySet<DMessageId>;
+  },
   onStreamingUpdate: (update: AixChatGenerateContent_DMessageGuts, isDone: boolean) => MaybePromise<void>,
 ): Promise<AixChatGenerateContent_FromConversation_Result> {
 
@@ -349,7 +363,15 @@ export async function aixChatGenerateContent_DMessage_FromConversation(
     // Aix ChatGenerate Request
     const aixChatContentGenerateRequest: AixAPIChatGenerate_Request = {
       systemMessage: await aixCGR_SystemMessage_FromDMessageOrThrow(chatSystemInstruction),
-      chatSequence: await aixCGR_ChatSequence_FromDMessagesOrThrow(chatHistoryWithoutSystemMessages, _assistantImagesFor(findLLMOrThrow(llmId))),
+      chatSequence: await aixCGR_ChatSequence_FromDMessagesOrThrow(
+        // AI content policies on what is sent, user and AI messages alike; the system instruction is authored content, never pruned.
+        // `aiContentPolicyExcludeIds` keeps a caller's messages (the inputs of a Beam merge) out of the policy.
+        applyAIBlockPoliciesToMessages(chatHistoryWithoutSystemMessages, 'send', {
+          dropEmptyMessages: true,
+          excludeMessageIds: clientOptions.aiContentPolicyExcludeIds,
+        }),
+        _assistantImagesFor(findLLMOrThrow(llmId)),
+      ),
       ...(clientOptions.tools?.length ? { tools: clientOptions.tools } : undefined),
       ...(clientOptions.toolsPolicy ? { toolsPolicy: clientOptions.toolsPolicy } : undefined),
     };
@@ -380,6 +402,14 @@ export async function aixChatGenerateContent_DMessage_FromConversation(
     if (!clientOptions.gemEnvironmentId) {
       const uc = _findRecentUpstreamContainer(chatHistoryWithoutSystemMessages, 'vnd.gem.interactions');
       if (uc) clientOptions = { ...clientOptions, gemEnvironmentId: uc.envId };
+    }
+
+    // [OpenAI Persistent Reasoning] The deadline of the oldest reply that has one: the API needs the conversation's first
+    // (reason 'activated') on every persistent request, and no later one. No fallback when it is missing or not the
+    // first: the request goes out and the API's refusal reaches the user.
+    if (!clientOptions.oaiPersistentDeadlineItem) {
+      const mode = chatHistoryWithoutSystemMessages.find(m => m.generator?.upstreamMode?.umt === 'vnd.oai.persistent')?.generator?.upstreamMode;
+      if (mode) clientOptions = { ...clientOptions, oaiPersistentDeadlineItem: { ...mode.deadlineItem } };
     }
 
     const { outcome, ...resultDMessage } = await aixChatGenerateContent_DMessage_orThrow(
@@ -461,7 +491,7 @@ interface _AixChatGenerateText_Simple {
  * Contract - expects ONLY text/text in/out (e.g. no Tools, no upstream Error messages, no Empty messages):
  * - User aborts are thrown as AbortError
  * - Other issues are thrown as Error
- * - Aix issues (network, model, etc.) that failed the generation (`aix.issue` parts, read with fragmentFailureText) are re-thrown as Error
+ * - Aix issues (network, model, etc.) that failed the generation (`aix.issue` parts, read with fragmentFailureText) are re-thrown as AixIssueThrow, carrying the failed record
  *
  * @throws AbortError if the user aborts the operation
  * @throws Error if there are issues with the LLM Output, the Upstream AI service, the Aix API
@@ -565,8 +595,9 @@ export async function aixChatGenerateText_Simple(
   const errorMessage = llFinal.fragments
     .map(fragmentFailureText)
     .filter(text => text !== null).join('\n');
+  const failedPart = llFinal.fragments.find(f => f.part.pt === 'aix.issue' && aixIssueFails(f.part.issue))?.part;
   if (errorMessage)
-    throw new Error('AIX: Error in response: ' + errorMessage);
+    throw failedPart?.pt === 'aix.issue' ? new AixIssueThrow('AIX: Error in response: ' + errorMessage, failedPart.issue) : new Error('AIX: Error in response: ' + errorMessage);
 
   // throw if the outcome is failed
   if (outcome === 'failed')
@@ -699,6 +730,7 @@ export async function aixChatGenerateContent_DMessage_orThrow<TServiceSettings e
   aixDecorateModelFromGlobals(aixModel, {
     vndAntContainerId: clientOptions?.antContainerId,
     vndOaiContainerId: clientOptions?.oaiContainerId,
+    vndOaiPersistentDeadlineItem: clientOptions?.oaiPersistentDeadlineItem,
     vndAntTransformInlineFiles: aixAccess.dialect === 'anthropic' ? getVndAntInlineFiles() : undefined,
     vndGeminiEnvironmentId: clientOptions?.gemEnvironmentId,
   });

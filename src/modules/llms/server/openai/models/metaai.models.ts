@@ -27,9 +27,9 @@ const _wireMetaAIModelItemSchema = z.object({
 });
 
 
-// [Meta AI] Pricing, USD per 1M tokens - https://dev.meta.ai/docs/pricing-rate-limits (2026-11-17).
-// Wonder and Spark are flat ("no long-context premium"); all Standard Spark versions share one rate. Ember bills a request
-// over 200K input tokens (cached included) at its long-context rates in full. Caching is automatic (prefix KV, no
+// [Meta AI] Pricing, USD per 1M tokens - https://dev.meta.ai/docs/pricing-rate-limits (2026-12-14).
+// Wonder, Spark and Ember 1.1 are flat ("no long-context premium"); all Standard Spark versions share one rate. Ember 1.0 bills
+// a request over 200K input tokens (cached included) at its long-context rates in full. Caching is automatic (prefix KV, no
 // breakpoints, no write charge): cached input bills at the reduced 'read' rate.
 // Web search grounding: $2.50 / 1K queries on top of tokens.
 const _wonderStandardPrice: ModelDescriptionSchema['chatPrice'] = {
@@ -46,32 +46,32 @@ const _sparkStandardPrice: ModelDescriptionSchema['chatPrice'] = {
   tools: { webSearch: 2.5 },
 };
 
-const _emberStandardPrice: ModelDescriptionSchema['chatPrice'] = {
+const _ember11StandardPrice: ModelDescriptionSchema['chatPrice'] = {
+  input: 0.07,
+  output: 0.35,
+  cache: { read: 0.002 },
+  tools: { webSearch: 2.5 },
+};
+
+const _ember10StandardPrice: ModelDescriptionSchema['chatPrice'] = {
   input: [{ upTo: 200000, price: 0.10 }, { upTo: null, price: 0.30 }],
   output: [{ upTo: 200000, price: 0.50 }, { upTo: null, price: 1.50 }],
   cache: { read: [{ upTo: 200000, price: 0.004 }, { upTo: null, price: 0.012 }] },
   tools: { webSearch: 2.5 },
 };
 
-// [Meta AI] Contributor tier: the same model at ~12x/21x lower rates, in exchange for permission to train on
-// prompts and completions; also lower team rate limits (150 RPM / 3M TPM vs 3,000 RPM / 4M TPM on Standard).
-// Spark 1.3 and 1.2 only: Wonder and Ember have no Contributor tier on the API.
-const _sparkContributorPrice: ModelDescriptionSchema['chatPrice'] = {
-  input: 0.10,
-  output: 0.20,
-  cache: { read: 0.002 },
-  tools: { webSearch: 2.5 },
-};
+// [Meta AI] Contributor tier (Meta trains on prompts and completions): 'muse-spark-1.3-contributor' and '-1.2-contributor'
+// are removed from the API on 2026-12-16 (pricing-rate-limits), so they are no longer curated; a listed '-contributor' id
+// is guessed from its Standard sibling, hidden, with no price.
 
 
 // Muse Spark parameters (Responses API, probed 2026-09-02 on all five Spark ids; effort re-probed 2026-10-21):
 // - reasoning.effort: 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'. 'none' parses but 400s on every Spark, Wonder and Ember
 //   model ("not supported for model"). Omitted, Wonder and Ember run at 'max' and Spark at 'high' - left as the vendor
 //   default (no initialValue).
-// - 'max' (extended reasoning beyond 'xhigh', same per-token price): muse-wonder-1.0, muse-ember-1.0, muse-spark-1.3 and 1.3-contributor. 1.1, 1.2
-//   and 1.2-contributor 400 on it. reasoning.md excludes 1.3-contributor, but it accepts and honors max (2026-10-15: 2.6-3.1K
-//   reasoning tokens at max vs 0.4-0.8K at xhigh on the same prompt, matching 1.3 Standard). 'max' on Wonder does not select
-//   Muse Wonder Full, a Muse Code-only variant (models.md).
+// - 'max' (extended reasoning beyond 'xhigh', same per-token price): muse-wonder-1.0, muse-ember-1.1 and 1.0, muse-spark-1.3
+//   (ember-1.1 probed 2026-12-14). Spark 1.1 and 1.2 400 on it. 'max' on Wonder does not select Muse Wonder Full, a Muse
+//   Code-only variant (models.md).
 // - web search: the OpenAI-shaped hosted 'web_search' tool, with search_context_size low|medium|high and an approximate
 //   user_location (dev.meta.ai/docs/search-grounding); $2.50 / 1K queries on top of tokens. Responses API only.
 const _sparkParamSpecs: ModelDescriptionSchema['parameterSpecs'] = [
@@ -112,12 +112,10 @@ const _museImageInterfaces: ModelDescriptionSchema['interfaces'] = [LLM_IF_OAI_R
 // Release dates: 1.1 2026-07-09 (ai.meta.com/blog/introducing-muse-spark-meta-model-api, which also dates Muse Image to
 // the same week - 07-07), 1.2 2026-08-05 (research.meta.ai/blog/introducing-muse-code-and-muse-spark-1-2), 1.3 2026-09-02
 // (Meta research blog, Wikipedia 'Muse Spark' release table), Wonder 1.0 2026-10-12 (research.meta.ai/blog/muse-wonder,
-// about.fb.com/news/2026/10/introducing-muse-wonder-models), Ember 1.0 2026-11-09 (research.meta.ai/blog/muse-ember). The API
-// exposes no dates (created: 0), so these are editorial.
+// about.fb.com/news/2026/10/introducing-muse-wonder-models), Ember 1.0 2026-11-09 (research.meta.ai/blog/muse-ember), Ember 1.1
+// 2026-12-08 (research.meta.ai/blog/muse-ember-1-1). The API exposes no dates (created: 0), so these are editorial.
 //
-// Array order = display order, newest first within a line (the uncurated-id guesser below relies on it). Contributor
-// variants are hidden by default: they train on the user's prompts and completions, so opting in should be a deliberate
-// choice (unhide in the models list).
+// Array order = display order, newest first within a line (the uncurated-id guesser below relies on it).
 const _knownMetaAIModels = llmsDefineManualMappings([
   {
     idPrefix: 'muse-wonder-1.0',
@@ -128,7 +126,7 @@ const _knownMetaAIModels = llmsDefineManualMappings([
     interfaces: _sparkInterfaces,
     parameterSpecs: _maxEffortParamSpecs,
     chatPrice: _wonderStandardPrice,
-    benchmark: { cbaElo: 1507 }, // Muse Wonder (Max)
+    benchmark: { cbaElo: 1513 }, // Muse Wonder (Max)
     pubDate: '20261012',
   },
   {
@@ -140,7 +138,7 @@ const _knownMetaAIModels = llmsDefineManualMappings([
     interfaces: _sparkInterfaces,
     parameterSpecs: _maxEffortParamSpecs,
     chatPrice: _sparkStandardPrice,
-    benchmark: { cbaElo: 1495 }, // Muse Spark 1.3 (Max)
+    benchmark: { cbaElo: 1497 }, // Muse Spark 1.3 (Max)
     pubDate: '20260902',
   },
   {
@@ -152,7 +150,7 @@ const _knownMetaAIModels = llmsDefineManualMappings([
     interfaces: _sparkInterfaces,
     parameterSpecs: _sparkParamSpecs,
     chatPrice: _sparkStandardPrice,
-    benchmark: { cbaElo: 1492 }, // Muse Spark 1.2 (xHigh)
+    benchmark: { cbaElo: 1494 }, // Muse Spark 1.2 (xHigh)
     pubDate: '20260805',
   },
   {
@@ -164,18 +162,30 @@ const _knownMetaAIModels = llmsDefineManualMappings([
     interfaces: _sparkInterfaces,
     parameterSpecs: _sparkParamSpecs,
     chatPrice: _sparkStandardPrice,
-    benchmark: { cbaElo: 1490 }, // Muse Spark 1.1
+    benchmark: { cbaElo: 1491 }, // Muse Spark 1.1
     pubDate: '20260709',
+  },
+  {
+    idPrefix: 'muse-ember-1.1',
+    label: 'Muse Ember 1.1',
+    description: 'Meta\'s smallest and most efficient reasoning model, for high-volume repeated work: sub-agent tasks, tool calls, routing, extraction and long-document parsing. Better than 1.0 at agentic tasks, coding subtasks, and document and image understanding, at a lower price with no long-context premium. Text, image, video, audio and PDF input. 1M context. Standard tier only.',
+    contextWindow: _SPARK_CONTEXT_WINDOW,
+    maxCompletionTokens: 524288, // documented (muse-ember.md)
+    interfaces: _sparkInterfaces,
+    parameterSpecs: _maxEffortParamSpecs,
+    chatPrice: _ember11StandardPrice,
+    pubDate: '20261208',
   },
   {
     idPrefix: 'muse-ember-1.0',
     label: 'Muse Ember 1.0',
-    description: 'Meta\'s smallest and most efficient reasoning model, for high-volume repeated work: sub-agent tasks, tool calls, routing, extraction and long-document parsing. Text, image, video, audio and PDF input. 1M context. Higher rates above 200K input tokens. Standard tier only.',
+    description: 'The original Muse Ember, Meta\'s smallest and most efficient reasoning model, for high-volume repeated work. Text, image, video, audio and PDF input. 1M context. Higher rates above 200K input tokens. Standard tier only.',
     contextWindow: _SPARK_CONTEXT_WINDOW,
     maxCompletionTokens: 524288, // documented (muse-ember.md); the server accepts more
     interfaces: _sparkInterfaces,
     parameterSpecs: _maxEffortParamSpecs,
-    chatPrice: _emberStandardPrice,
+    chatPrice: _ember10StandardPrice,
+    benchmark: { cbaElo: 1478 }, // Muse Ember (Max)
     pubDate: '20261109',
   },
   {
@@ -185,30 +195,6 @@ const _knownMetaAIModels = llmsDefineManualMappings([
     contextWindow: null, // undocumented for the image model (the text prompt is small by construction)
     interfaces: _museImageInterfaces,
     pubDate: '20260707',
-  },
-  {
-    idPrefix: 'muse-spark-1.3-contributor',
-    label: 'Muse Spark 1.3 (Contributor)',
-    description: 'Muse Spark 1.3 on the Contributor tier: ~12x cheaper input and ~21x cheaper output, in exchange for Meta training on your prompts and completions. Lower rate limits. Same model and capabilities as the Standard tier.',
-    contextWindow: _SPARK_CONTEXT_WINDOW,
-    maxCompletionTokens: _SPARK_MAX_OUTPUT_TOKENS,
-    interfaces: _sparkInterfaces,
-    parameterSpecs: _maxEffortParamSpecs,
-    chatPrice: _sparkContributorPrice,
-    pubDate: '20260902',
-    hidden: true,
-  },
-  {
-    idPrefix: 'muse-spark-1.2-contributor',
-    label: 'Muse Spark 1.2 (Contributor)',
-    description: 'Muse Spark 1.2 on the Contributor tier: ~12x cheaper input and ~21x cheaper output, in exchange for Meta training on your prompts and completions. Lower rate limits. Same model and capabilities as the Standard tier.',
-    contextWindow: _SPARK_CONTEXT_WINDOW,
-    maxCompletionTokens: _SPARK_MAX_OUTPUT_TOKENS,
-    interfaces: _sparkInterfaces,
-    parameterSpecs: _sparkParamSpecs,
-    chatPrice: _sparkContributorPrice,
-    pubDate: '20260805',
-    hidden: true,
   },
 ]);
 
@@ -251,15 +237,17 @@ const _ortOpenWeightMetaModels: ReadonlyArray<Pick<KnownModel, 'idPrefix' | 'pub
 
 /**
  * Lookup for OpenRouter: match an OR Meta model ID to a known hardcoded model (OR's `created` is the onboarding date and
- * api.meta.ai reports created: 0, so pubDate must come from here). OR lists 'meta/muse-spark-*' (+ '-contributor'), the
- * unversioned 'meta/muse-wonder' (resolved to the newest curated Standard version of the line), and the open-weight
- * 'meta/muse-spark-open' and 'meta/muse-glimmer-30b' (_ortOpenWeightMetaModels).
+ * api.meta.ai reports created: 0, so pubDate must come from here). OR lists 'meta/muse-spark-*' (its '-contributor' ids no
+ * longer match), the unversioned 'meta/muse-wonder' and 'meta/muse-ember', and the open-weight 'meta/muse-spark-open' and
+ * 'meta/muse-glimmer-30b' (_ortOpenWeightMetaModels). An unversioned id is OR's launch listing of the line (canonical slugs
+ * muse-wonder-20261012, muse-ember-20261109) and later versions get their own ids ('meta/muse-ember-1.1:free'), so it
+ * resolves to the oldest curated Standard version of the line.
  * @param orModelName - The model name after stripping 'meta/' (e.g. 'muse-spark-1.3')
  */
 export function llmOrtMetaLookup(orModelName: string): OrtVendorLookupResult | undefined {
   const entry = _knownMetaAIModels.find(m => m.idPrefix === orModelName)
     ?? _ortOpenWeightMetaModels.find(m => m.idPrefix === orModelName)
-    ?? (/^muse-[a-z]+$/.test(orModelName) ? _knownMetaAIModels.find(m => m.idPrefix.startsWith(`${orModelName}-`) && !m.idPrefix.endsWith(_METAAI_CONTRIBUTOR_SUFFIX)) : undefined);
+    ?? (/^muse-[a-z]+$/.test(orModelName) ? _knownMetaAIModels.filter(m => m.idPrefix.startsWith(`${orModelName}-`) && !m.idPrefix.endsWith(_METAAI_CONTRIBUTOR_SUFFIX)).pop() : undefined); // newest-first array: last = oldest
   if (!entry?.interfaces) return undefined;
 
   const interfaces = entry.interfaces.filter(i => _ORT_META_IF_ALLOWLIST.has(i));
@@ -272,10 +260,10 @@ export function llmOrtMetaLookup(orModelName: string): OrtVendorLookupResult | u
 }
 
 
-// [Meta AI] The list API is type-blind and the catalog mixes families: 'muse-voice-transcribe-1.0' (speech-to-text on its
-// own /v1/asr endpoints; 404 model_not_found on /v1/responses) and 'sam-3.1' (segmentation: boxes and masks as special-token
-// text on /v1/responses) must never reach the chat picker. Muse Image stays: it is a Responses-API model with image output.
-const _METAAI_NON_CHAT_PREFIXES = ['muse-voice-transcribe-', 'sam-'];
+// The list mixes endpoints without a type field. ASR, live voice and video have their own protocols.
+// SAM returns segmentation tokens. Image needs per-version opt-in: Image 1 works on Responses,
+// Image 2 only on /images (verified 2026-12-17). Never infer that route from a sibling.
+const _METAAI_NON_CHAT_PREFIXES = ['muse-voice-', 'muse-realtime-', 'muse-video-', 'sam-'];
 
 const _METAAI_CONTRIBUTOR_SUFFIX = '-contributor';
 
@@ -357,8 +345,9 @@ export function metaAIModelsToModelDescriptions(wireModels: unknown): ModelDescr
       continue;
     }
 
-    // drop the non-chat families by id (the API gives us nothing else to go by)
     if (_METAAI_NON_CHAT_PREFIXES.some(prefix => model.id.startsWith(prefix)))
+      continue;
+    if (model.id.startsWith('muse-image-') && !_knownMetaAIModels.some(m => model.id === m.idPrefix || model.id.startsWith(m.idPrefix + '-')))
       continue;
 
     // known models get full caps/pricing (a suffixed id of a curated version, e.g. a dated snapshot, prefix-matches it);

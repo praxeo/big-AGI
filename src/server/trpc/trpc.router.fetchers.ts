@@ -204,8 +204,8 @@ async function _fetchFromTRPC<TBody extends object | undefined | FormData, TOut>
   let debugCleanUrl, debugHost, hiddenHostname: string | undefined;
   try {
     const { protocol, pathname, host, hostname } = new URL(url);
-    // an API key pasted into a host field: a single label holding a long run with digits (names are words, or dotted)
-    hiddenHostname = !hostname.includes('.') && /(?=[a-z0-9]*\d)[a-z0-9]{20,}/.test(hostname) ? hostname : undefined;
+    // an API key pasted into a host field: a single label opening with `sk-` or holding a long run with digits (names are words, or dotted)
+    hiddenHostname = !hostname.includes('.') && /^sk-|(?=[a-z0-9]*\d)[a-z0-9]{20,}/.test(hostname) ? hostname : undefined;
     debugHost = hiddenHostname ? '(hidden: looks like an API key)' : host;
     debugCleanUrl = decodeURIComponent(`${protocol}//${debugHost}${pathname}`);
   } catch {
@@ -261,7 +261,7 @@ async function _fetchFromTRPC<TBody extends object | undefined | FormData, TOut>
   } catch (error: any) {
 
     const errorName: string = error?.name || 'UnknownError';
-    const errorString = safeErrorString(error) || 'unknown fetch error';
+    const errorString = hiddenHostname ? 'fetch failed' : safeErrorString(error) || 'unknown fetch error'; // the runtime's text can quote the URL
 
     // 1. [shall be handled before] AbortError - user cancelled the request, signal?.aborted shall be true, or ResponseAborted in Next.js (when HMR or similar)
     if (['AbortError', 'ResponseAborted'].includes(errorName) /*|| (signal && signal.aborted)*/)
@@ -322,7 +322,7 @@ async function _fetchFromTRPC<TBody extends object | undefined | FormData, TOut>
       if (causeMessage)
         connectionMessage += ` \nTechnical cause: ${_period(causeMessage)}`;
       if (prettyShowUrl)
-        connectionMessage += ` \n\nPlease make sure the Server can access -> ${debugCleanUrl}`;
+        connectionMessage += ` \n\nThe app's server could not reach -> ${debugCleanUrl} \nCheck the address and that the service is running. A local or private address is reachable only from the server's own machine or network.`;
     }
     // the host goes along unless the runtime named it already (a DNS cause does)
     const hostNamed = !!debugHost && [errorString, causeMessage].some(text => text?.includes(debugHost));
@@ -389,7 +389,8 @@ async function _fetchFromTRPC<TBody extends object | undefined | FormData, TOut>
         + (payloadString ? `: \n${payloadString}` : '')
         // Custom hints for common issues from select providers
         + (s === 403 && moduleName === 'Gemini' && payloadString?.includes('Requests from referer') ? ' \n\nGemini: Check API key restrictions in Google Cloud Console' : '')
-        + (urlIsLikelyCause ? ` \n\nPlease make sure the Server can access -> ${debugCleanUrl}` : ''),
+        + (s === 401 ? ' \n\nThe service refused access: check the API key.' : '')
+        + (urlIsLikelyCause ? ` \n\nCheck that this is the API address of the service, not a website -> ${debugCleanUrl}` : ''),
       // cause: payload, // NOT an Error - do not use even to preserve original error payload as cause
     });
   }
@@ -414,7 +415,7 @@ async function _fetchFromTRPC<TBody extends object | undefined | FormData, TOut>
         connErrorName: error.connErrorName,
         httpStatus: error.httpStatus,
         message: `[${moduleName} parsing issue]: ${error.message}`
-          + ` \n\nPlease make sure the Server can access -> ${debugCleanUrl}`,
+          + ` \n\nCheck that this is the API address of the service, not a website -> ${debugCleanUrl}`,
         // cause: error.cause, // REMOVE the cause
       });
 

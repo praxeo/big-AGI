@@ -147,6 +147,7 @@ let nextConfig: NextConfig = {
     return [
       { source: '/a/ph/static/:path*', destination: 'https://us-assets.i.posthog.com/static/:path*' },
       { source: '/a/ph/array/:path*', destination: 'https://us-assets.i.posthog.com/array/:path*' },
+      { source: '/a/ph/k/:path*', destination: 'https://us.i.posthog.com/i/v0/e/:path*' }, // event capture, renamed client-side past blocker lists (PostHogAnalytics.tsx)
       { source: '/a/ph/:path*', destination: 'https://us.i.posthog.com/:path*' },
       // Dev tools hub: unified index at /dev (static page in /public/dev/index.html)
       { source: '/dev', destination: '/dev/index.html' },
@@ -160,6 +161,12 @@ let nextConfig: NextConfig = {
     return [
       // /preview: 2025 dark-launch marketing page (prod-only [PROD] commit) - Google indexed it, keep the 301 to preserve searchers
       { source: '/preview', destination: 'https://big-agi.com/', permanent: true },
+    ];
+  },
+  async headers() {
+    return [
+      // Shared chats are unlisted, not searchable. Not a robots.txt Disallow: a blocked page can still be listed, and its noindex is never read
+      { source: '/link/:path*', headers: [{ key: 'X-Robots-Tag', value: 'noindex' }] },
     ];
   },
 
