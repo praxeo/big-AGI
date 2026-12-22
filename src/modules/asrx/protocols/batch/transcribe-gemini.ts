@@ -1,9 +1,9 @@
 /**
- * Gemini batch transcription adapter (gemini-3.5-transcribe).
+ * Gemini batch transcription adapter (gemini-transcribe-1, and gemini-3.5-transcribe for speaker labels).
  *
- * Endpoint: POST {host}/v1beta/interactions - the ONLY working surface: `generateContent` is also
- *           listed, but accepts + bills the audio and returns an empty part (verified 2026-08-28).
- *           Synchronous: the POST completes with the transcript (44-min audio -> ~20s).
+ * Endpoint: POST {host}/v1beta/interactions. `generateContent` transcribes too, with the mode, speakers
+ *           and vocabulary in `generationConfig.audioTranscriptionConfig` (not used here).
+ *           Synchronous: the POST completes with the transcript (90-min audio -> ~20s).
  * Access:   isomorphic `geminiAccess` in CSF form (`?key=` + JSON Content-Type only, CORS-verified).
  *           Multi-key (GH #653) is pinned to ONE key for the whole run - a file uploaded under one
  *           project's key is invisible to another's.
@@ -15,18 +15,19 @@
  *           deleted after the run (48h retention otherwise).
  * Privacy:  `store: false` - the interaction record is not retained (GET 404s after).
  * Response: transcript is in `steps[].content[].text` of `model_output` steps; `output_text` is
- *           ALWAYS empty. Silence completes with zero content items. No detected-language, no
- *           confidence.
+ *           ALWAYS empty. Silence completes with zero content items. No confidence; Transcribe 1 gives
+ *           the detected language in verbatim mode only (`language_code` on the spans, not read).
  * Speakers: `mode: {type: 'verbatim', diarization_mode: 'speaker'}` - smart mode 400s with
  *           diarization, and there is no speaker-count hint. Labels never enter the text:
  *           `word_info` annotations on the content item carry `speaker: 'spk:N'` per turn with
- *           start/end indices into it; rebuilt here as 'Speaker N:' turns, like Deepgram and OpenAI.
- *           Smart mode dropped one speaker's turns on a two-speaker clip where verbatim was complete.
+ *           start/end positions into it, in UTF-8 bytes; rebuilt here as 'Speaker N:' turns, like
+ *           Deepgram and OpenAI.
+ *           Smart mode on 3.5 dropped a part of short two-speaker clips in 8 of 12 runs, Transcribe 1 in none.
  *           TODO: default to verbatim? smart is the default (gemini.vendor.ts, and the fallback below).
  * Config:   `mode` takes 'smart' | 'verbatim' as plain strings; `language_codes` (BCP-47) and
- *           `custom_vocabulary` (<=1000 terms; 400s with diarization or word timestamps).
- * Limits:   audio bills at 25 tok/s against the 98,304-token input cap -> ~65 minutes; over-cap
- *           fails with a generic `Invalid input received.` (61 min passes, 88 min fails).
+ *           `custom_vocabulary` (<=1000 terms; not sent with diarization, though both models take the two together).
+ * Limits:   audio counts 25 tok/s. Google documents 8 hours for Transcribe 1, and 30 minutes of speaker
+ *           labels for 3.5, whose hard cap is 98,304 tokens, ~65 minutes. The error gives both counts.
  */
 
 import { z } from 'zod';
@@ -84,9 +85,9 @@ export const asrxTranscribeGemini: TranscribeBackendFn<ASRxAccess_Gemini> = asyn
   };
 
   // Resolve model and profile
-  const model = modelPickOrAuto(profile.asrModel, ASRX_MODELS.gemini) ?? ASRX_DEFAULTS.GEMINI_MODEL;
   const mode = profile.mode ?? 'smart';
   const diarize = !!profile.diarize;
+  const model = diarize ? ASRX_DEFAULTS.GEMINI_MODEL_SPEAKERS : (modelPickOrAuto(profile.asrModel, ASRX_MODELS.gemini) ?? ASRX_DEFAULTS.GEMINI_MODEL);
   const language = languageCode ?? profile.language;
   const languageCodes = language ? language.split(/[,\s]+/).filter(Boolean) : [];
   const vocabulary = profile.keywords?.map(k => k.trim()).filter(Boolean).slice(0, 1000) ?? [];
@@ -137,9 +138,7 @@ export const asrxTranscribeGemini: TranscribeBackendFn<ASRxAccess_Gemini> = asyn
 
     if (!response.ok) {
       const errorText = await response.text().catch(() => '');
-      // over-cap audio (~65 min at 25 tok/s) fails with this generic message - annotate the likely cause
-      const lengthHint = errorText.includes('Invalid input received') ? ` (audio may exceed the model's ~65 minute limit)` : '';
-      throw new Error(`Gemini ${response.status}: ${errorText || response.statusText}${lengthHint}`);
+      throw new Error(`Gemini ${response.status}: ${errorText || response.statusText}`);
     }
 
     // Parse + validate
@@ -191,12 +190,14 @@ export const asrxTranscribeGemini: TranscribeBackendFn<ASRxAccess_Gemini> = asyn
 function _speakerTurns(content: GeminiWire_Content): string | undefined {
   const { text, annotations } = content;
   if (!text || !annotations?.length) return undefined;
+  const utf8 = new TextEncoder().encode(text); // the span positions are UTF-8 bytes
+  const textBetween = (start: number, end?: number) => new TextDecoder().decode(utf8.subarray(start, end)).trim();
   const turns: string[] = [];
   let speaker: string | undefined;
   let cursor = 0;
   for (const span of annotations) {
     if (span.type !== 'word_info' || !span.speaker || span.end_index === undefined || span.end_index <= cursor) continue;
-    const spanText = text.slice(cursor, span.end_index).trim();
+    const spanText = textBetween(cursor, span.end_index);
     cursor = span.end_index;
     if (!spanText) continue;
     if (span.speaker !== speaker) {
@@ -206,7 +207,7 @@ function _speakerTurns(content: GeminiWire_Content): string | undefined {
       turns[turns.length - 1] += ' ' + spanText;
   }
   if (!turns.length) return undefined;
-  const tail = text.slice(cursor).trim();
+  const tail = textBetween(cursor);
   if (tail) turns[turns.length - 1] += ' ' + tail;
   return turns.join('\n\n');
 }

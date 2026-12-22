@@ -4,9 +4,24 @@ import type { ModelDescriptionSchema } from '../../llm.server.types';
 
 import { formatPubDate, fromManualMapping, llmsDefineManualMappings } from '../../models.mappings';
 
+import { wireNovitaListOutputSchema, WireNovitaModel } from '../wiretypes/novita.wiretypes';
+
+
+/* <upkeep>
+ * sources    api.novita.ai/openai/v1/models describes each model, prices included, and answers without a key
+ *            novita.ai/pricing lists what is served. Its page source embeds the site catalog, which knows more than the
+ *            listing: model_released_at (the creator's date, on half the rows), offline_at, discount, the cache write
+ *            rates for 30m and 1h, max_output_tokens_thinking
+ *            docs.novita.ai/llms-full.txt has the changelog: retirements are announced there, with date and replacement
+ * remove     a row that names no chat/completions endpoint is dropped by the filter. A non-chat family that names it, or a
+ *            test row, goes on the deny list. A test row is missing from novita.ai/pricing and from the site catalog, and
+ *            its page novita.ai/models/llm/<slug> is not found
+ * retired    no row past its announced date is listed: the listing drops them, and nothing is left to do here
+ * </upkeep> */
+
+
 // --- Novita Model ID inference (auto-derived from _novitaKnownModels) ---
 export type LlmsNovitaModelId = typeof _novitaKnownModels[number]['idPrefix'];
-import { wireNovitaListOutputSchema, WireNovitaModel } from '../wiretypes/novita.wiretypes';
 
 
 export function novitaHeuristic(hostname: string) {
@@ -14,37 +29,27 @@ export function novitaHeuristic(hostname: string) {
 }
 
 
-const _novitaKnownModels = llmsDefineManualMappings([
-  // NOTE: we don't need manual patching as we have enough info from API
-]);
+const _novitaKnownModels = llmsDefineManualMappings([]);
 
 const _novitaDenyListContains: string[] = [
-  // OCR models - not chat models
-  'paddleocr',
-  'deepseek-ocr',
-  // internal test/staging rows: status=1 and zero-priced, but absent from the novita.ai/pricing catalog
-  // and their /models/llm/<slug> page answers "The requested model could not be found".
-  'bunny',
-  'dev/glm46',
-] as const;
+  // listed by the API only, priced as glm-5.3-flash: not on novita.ai/pricing, not in the site catalog, no model page
+  'glm-5.3-flash-z-ai',
+];
 
 
 function _prettyModelId(model: WireNovitaModel): string {
-  // Use display_name if available, otherwise format id
   if (model.display_name)
     return model.display_name;
-  if (model.title)
-    return model.title;
 
-  // Format id: "deepseek/deepseek-v3-0324" => "Deepseek V3 0324"
+  // 'deepseek/deepseek-v3-0324' => 'Deepseek V3 0324'
   return model.id
-    .replace(/^[^/]+\//, '') // remove vendor prefix like "deepseek/"
-    .replaceAll(/[_-]/g, ' ') // replace underscores or dashes with spaces
+    .replace(/^[^/]+\//, '')
+    .replaceAll(/[_-]/g, ' ')
     .split(' ')
     .map(piece => {
-      if (piece.match(/^\d+(\.\d+)*$/)) return piece; // keep version numbers as-is
+      if (piece.match(/^\d+(\.\d+)*$/)) return piece;
       if (piece.toLowerCase() === 'ai') return 'AI';
-      if (piece.match(/^v\d/i)) return piece.toUpperCase(); // V1, V2, V3
+      if (piece.match(/^v\d/i)) return piece.toUpperCase();
       return piece.charAt(0).toUpperCase() + piece.slice(1).toLowerCase();
     })
     .join(' ')
@@ -52,7 +57,7 @@ function _prettyModelId(model: WireNovitaModel): string {
 }
 
 /** USD per 1M tokens from hundredths of a cent; 'is_tiered_billing' rows fold their input-length tiers into { upTo, price }[] */
-function _novitaTieredPrice(model: WireNovitaModel, field: 'prompt' | 'completion' | 'input_cache_read', flat: number | undefined) {
+function _novitaTieredPrice(model: WireNovitaModel, field: 'prompt' | 'completion' | 'input_cache_read' | 'input_cache_write', flat: number | undefined) {
   const flatUsd = flat === undefined ? undefined : flat / 10000;
   const tiers = model.is_tiered_billing ? model.tiered_billing_configs : undefined;
   if (!tiers?.length) return flatUsd;
@@ -70,46 +75,39 @@ function _novitaTieredPrice(model: WireNovitaModel, field: 'prompt' | 'completio
 export function novitaModelsToModelDescriptions(wireModels: unknown): ModelDescriptionSchema[] {
   const parsed = wireNovitaListOutputSchema.parse(wireModels);
 
+  // image models are listed as 'chat' too, but name no endpoints: they answer on /images/generations (ming-image-0.1-*).
+  // Checked only while the listing names endpoints at all, so that a dropped field does not empty the list
+  const listsEndpoints = parsed.data.some(model => model.endpoints?.length);
+
   return parsed.data
-    // Filter out non-chat models and denied models
     .filter((model) => {
-      // status=4 marks retired rows (listed in Aug 2026, dropped from the listing since). Only 4 is excluded -
-      // an unknown future status stays in.
+      // status 4 is a retired row; an unknown status stays in
       if (model.status === 4)
         return false;
 
-      // Only include chat models
       if (model.model_type && model.model_type !== 'chat')
         return false;
 
-      // Skip models without chat endpoints
-      if (model.endpoints && !model.endpoints.includes('chat/completions'))
+      if (listsEndpoints && !model.endpoints?.includes('chat/completions'))
         return false;
 
-      // Apply deny list
       return !_novitaDenyListContains.some(denied => model.id.toLowerCase().includes(denied));
     })
 
     .map((model): ModelDescriptionSchema => {
-      // Label
       const label = _prettyModelId(model);
 
-      // Description
       let description = model.description || '';
       if (description.length > 200)
         description = description.slice(0, 200) + '...';
 
-      // Context window: API value or null, never a guess
-      // no '[?]' marker (evaluated 2026-08-14): API-characterized (model_type/endpoints filters) - see llmsLabelUncurated
+      // API value or null, never a guess; no '[?]' marker: the model_type and endpoints filters prove chat (llmsLabelUncurated)
       const contextWindow = model.context_size || null;
 
-      // Max completion tokens
       const maxCompletionTokens = model.max_output_tokens || undefined;
 
-      // Interfaces
       const interfaces: DModelInterfaceV1[] = [LLM_IF_OAI_Chat];
 
-      // Check features array for capabilities
       const features = model.features || [];
       if (features.includes('function-calling'))
         interfaces.push(LLM_IF_OAI_Fn);
@@ -118,25 +116,23 @@ export function novitaModelsToModelDescriptions(wireModels: unknown): ModelDescr
       if (features.includes('structured-outputs'))
         interfaces.push(LLM_IF_OAI_Json);
 
-      // Check input modalities for vision
       const inputModalities = model.input_modalities || [];
       if (inputModalities.includes('image'))
         interfaces.push(LLM_IF_OAI_Vision);
 
-      // Check output modalities for audio (e.g., Qwen3 Omni)
       const outputModalities = model.output_modalities || [];
       if (outputModalities.includes('audio'))
         interfaces.push(LLM_IF_Outputs_Audio);
 
-      // Pricing: API returns hundredths of a cent per million tokens, convert to USD per 1M tokens
-      // (the internal pricing unit). e.g., 2700 -> $0.27/1M input for deepseek-v3-0324; 700 -> $0.07/1M.
-      // Automatic upstream caching: a cache read price gets the informational caching tag.
+      // a cache read price gets the caching tag, which is informational: the docs call caching automatic, not probed on
+      // the rows that quote a write. That is the rate of a 5-minute entry (novita.ai/pricing); 30m and 1h have no field here
       const cacheRead = _novitaTieredPrice(model, 'input_cache_read', model.pricing?.input_cache_read?.price_per_m);
+      const cacheWrite = _novitaTieredPrice(model, 'input_cache_write', model.pricing?.input_cache_write?.price_per_m);
       const chatPrice = (model.input_token_price_per_m !== undefined && model.output_token_price_per_m !== undefined)
         ? {
           input: _novitaTieredPrice(model, 'prompt', model.input_token_price_per_m),
           output: _novitaTieredPrice(model, 'completion', model.output_token_price_per_m),
-          ...(cacheRead !== undefined && { cache: { read: cacheRead } }),
+          ...(cacheRead !== undefined && { cache: { read: cacheRead, ...(cacheWrite !== undefined && { write: cacheWrite, duration: 300 }) } }),
         }
         : undefined;
       if (chatPrice?.cache)
@@ -153,12 +149,8 @@ export function novitaModelsToModelDescriptions(wireModels: unknown): ModelDescr
         hidden: false,
       });
 
-      // pubDate fallback: Novita's 'created' is its platform listing date - it equals the catalog's
-      // 'platform_release_at' on 89 of the 98 rows that publish both (2026-08-17), never the upstream
-      // 'model_released_at' - and it is a genuine 2024-2026 spread, not a constant, so it drives the "new"
-      // badge for models without an editorial pubDate. Day-0 additions land within days of the real release;
-      // a back-catalog add does not (nemotron-3-nano-30b-a3b: listed 2026-06-09, released 2025-12-14).
-      // An editorial pubDate (from _novitaKnownModels) always wins.
+      // 'created' is Novita's listing date, not the creator's release, which the listing does not carry: days after a
+      // day-0 release, months for a back-catalog add (qwen3-vl-plus: five). An editorial pubDate wins.
       if (md.pubDate === undefined && md.created)
         md.pubDate = formatPubDate(md.created);
 
@@ -166,7 +158,6 @@ export function novitaModelsToModelDescriptions(wireModels: unknown): ModelDescr
     })
 
     .sort((a: ModelDescriptionSchema, b: ModelDescriptionSchema): number => {
-      // Sort by creation date (newer first), then by id
       if (a.created !== b.created)
         return (b.created || 0) - (a.created || 0);
       return a.id.localeCompare(b.id);

@@ -6,16 +6,18 @@ import type { ModelDescriptionSchema } from '../../llm.server.types';
 import { fromManualMapping, type ManualMappings } from '../../models.mappings';
 
 
-// [LocalAI]
+/* <upkeep>
+ * sources    github.com/mudler/LocalAI gallery/index.yaml. The served id is an entry's overrides.name when set, upper case
+ *            kept, else its lowercase name
+ * remove     derive _hideLocalAIModels from the whole index: it hides no entry tagged chat but the embedding models that the
+ *            gallery tags as chat ('bert-embeddings', 'qwen3-embedding-*')
+ * </upkeep> */
+
+
 const _knownLocalAIChatModels: ManualMappings = [];
 const _knownLocalAIPrice = { input: 'free', output: 'free' } as const;
-// non-chat models to hide: matched as LOWERCASED substrings of the model id, as LocalAI ids are
-// user-chosen gallery names.
-// [LocalAI, 2026-08-17] re-derived against the whole gallery index (mudler/LocalAI gallery/index.yaml,
-// 1683 entries): the previous list hid 93 and matched case-sensitively, so the four
-// 'Qwen3-VL-Embedding/Reranker-*-GGUF' ids slipped through (a gallery entry's `overrides.name` wins over
-// its lowercase entry name and becomes the served id). Now 440 hide; the only chat-tagged entries caught
-// are embedding models the gallery itself mis-tags ('bert-embeddings', 'qwen3-embedding-*').
+
+// non-chat models to hide, as lowercase substrings of the id: ids are user-chosen gallery names
 const _hideLocalAIModels = [
   'rerank', // vector search
   'stablediffusion', 'sd-', 'sdxl', 'dreamshaper', 'flux', // text-to-image
@@ -32,18 +34,15 @@ const _hideLocalAIModels = [
 ];
 
 export function localAIModelSortFn(a: ModelDescriptionSchema, b: ModelDescriptionSchema): number {
-  // hidden to the bottom
+  // hidden last, else the API's order
   if (a.hidden && !b.hidden) return 1;
   if (!a.hidden && b.hidden) return -1;
-
-  // keep the order from the API
   return 0;
 }
 
 
 export function localAIModelToModelDescription(modelId: string): ModelDescriptionSchema {
 
-  // heuristics to extract a label from the model ID
   const label = modelId
     .replace('.gguf', '')
     .replace('ggml-', '')
@@ -57,7 +56,7 @@ export function localAIModelToModelDescription(modelId: string): ModelDescriptio
 
   const description = `LocalAI model. File: ${modelId}`;
 
-  // very dull heuristics
+  // guessed from the id
   const interfaces = [LLM_IF_OAI_Chat, LLM_IF_OAI_Fn];
   const lcModelId = modelId.toLowerCase(); // gallery ids keep their upper case ('Qwen3-VL-...-GGUF')
   if (['vision', 'llava', '-vl-', 'minicpm-v'].some(match => lcModelId.includes(match)))
@@ -69,11 +68,8 @@ export function localAIModelToModelDescription(modelId: string): ModelDescriptio
     idPrefix: modelId,
     label,
     description,
-    contextWindow: null, // 'not provided'
+    contextWindow: null, // not listed
     interfaces,
-    // parameterSpecs
-    // maxCompletionTokens
-    // benchmark
     chatPrice: _knownLocalAIPrice,
     hidden: _hideLocalAIModels.some(match => lcModelId.includes(match)),
   });

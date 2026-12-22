@@ -8,29 +8,87 @@ import type { ModelDescriptionSchema, OrtVendorLookupResult } from '../../llm.se
 import { createVariantInjector, ModelVariantMap } from '../../llm.server.variants';
 import { formatPubDate, fromManualMapping, type KnownLink, type KnownModel, llmDevCheckModels_DEV, llmsDefineModels, llmsLabelUncurated } from '../../models.mappings';
 
-// --- OpenAI Model ID inference (auto-derived from _knownOpenAIChatModels) ---
+
+/* <lineup>
+ * Astra        6 Astra -> 6.2 Astra -> 6.3 Astra; 6.1 Astra was pulled before launch
+ * Base, Sol    5, 5.1, 5.2 -> 5.4 -> 5.5 -> 5.6 Sol -> 6 Sol -> 6.1 Sol -> 6.2 Sol
+ * Mini, Terra  5 mini -> 5.4 mini -> 5.6 Terra -> 6.1 Terra
+ * Nano, Luna   5 nano -> 5.4 nano -> 5.6 Luna -> 6 Luna
+ * Pro          5 Pro, 5.2 Pro -> 5.4 Pro -> 5.5 Pro; since 5.6 a reasoning mode (no gpt-5.6-pro), pinned in ::pro variants
+ * Codex        5.1 Codex, Codex Max, Codex Mini, 5.2 Codex -> 5.3 Codex, then the Sol line
+ * Instant      chat-latest, ChatGPT's Instant model, repointed without notice: it replaced the gpt-5.x-chat-latest ids
+ * Audio        GPT Audio, Audio Mini -> Audio 1.5, on Chat Completions
+ * Search       5 Search API, hidden: web search on a regular model does better
+ * Healthcare   configurations of 6.3 Astra, 6.2 Astra and Sol, 6 Astra, 6.1 Sol and Terra, 6 Luna: hidden, eligible customers
+ * Older        4o, 4o mini, 4.1, 4.1 mini: hidden, each description names the replacement
+ * Not chat     Realtime, Live, Transcribe (src/modules/asrx), TTS (src/modules/speex), Image (src/modules/t2i), 5 Image, Sora,
+ *              Embedding, Moderation, Safeguard
+ * Gated        Cyber (Daybreak), Rosalind, Astra Law: 'does not exist or you do not have access' on our key
+ * Gone         3.5 Turbo, 4, 4 Turbo and its previews, chatgpt-4o-latest, the 4o Search and Audio previews, o1, o1 Pro, o3,
+ *              o3 Pro, o3 mini, o4 mini, Deep Research, codex-mini-latest, 5 Codex, 5.3 Codex Spark, the gpt-5.x-chat-latest
+ *              ids, computer-use-preview. Shut down, rows kept while OpenRouter serves them through Azure: 4o 2024-05-13,
+ *              4.1 nano, 5, 5 mini, 5 nano, the 5.1 Codex family, 5.2 Codex; and 5 Pro, which only Azure still serves
+ *
+ * Tiers        rank within a generation only: Sol led 5.6 and is the middle of 6. Since 5.6 ids are tier pointers without
+ *              snapshots, and a generation ships tier by tier: _inferOpenAITieredModel covers a listed tier without a row
+ * 5.6          first with tier ids, effort 'max', Pro as `reasoning.mode`, and cache writes billed at 1.25x
+ * 5.4          first to keep the reasoning of earlier turns (`reasoning.context`): 5.3 Codex and older 400 on it
+ * </lineup> */
+
+/* <upkeep>
+ * sources    developers.openai.com/api/docs/{pricing,models,deprecations,changelog}.md and models/<id>.md, raw by curl; index:
+ *            developers.openai.com/llms.txt. Pricing puts ChatGPT, Codex, Cyber and Search under 'Specialized models', audio
+ *            apart. Deprecations: 'Upcoming' ids still answer, 'Past' ones are dead
+ * schema     _upstream/openai.responses.create.spec.md (sync.sh)
+ * keys       OPENAI_API_KEY; OPENROUTER_API_KEY and BEDROCK_BEARER_TOKEN for the hosts. No Azure key
+ * list       ids, real `created` dates and `shutdown_date`, null until announced: the listing checker reports a row whose
+ *            description lacks the date. A shut-down id leaves the list, while GET /v1/models/<id> still answers 200 with
+ *            its past date. 'gpt-5.6' answers and is not listed
+ * alive      1 token on /v1/chat/completions: 404 'has been deprecated' is dead. /v1/responses can answer 'does not exist or
+ *            you do not have access' instead (o3), the text of a gated or unknown id
+ * remove     the deprecations page names the exact id: a bare alias can outlive its snapshot (gpt-4o-search-preview did). Azure
+ *            has no key: its retirement schedule (azure.models.ts) says what it still serves. Kept rows go on ignoreStale in
+ *            openaiValidateModelDefs_DEV
+ * followers  Azure (azure.models.ts); OpenRouter (llmOrtOaiLookup); Bedrock (KNOWN_MANTLE_ONLY: a row per GPT id AWS hosts, in
+ *            this file's order, sizes from the cards at docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html, ids
+ *            from GET bedrock.us-east-1.amazonaws.com/foundation-models); _priceMultiplierFromServiceTier in
+ *            openai.responses.parser.ts, the server side of enumOverlayXPrice; Auto picks; id matches in openai.responsesCreate.ts
+ *            and openai.chatCompletions.ts; names (dMessageUtils.tsx); kb/modules/LLM-openai-responses.md, the measured contract
+ * </upkeep> */
+
+
 export type LlmsOpenAIModelId = typeof _knownOpenAIChatModels[number]['idPrefix'];
 
-// Updating notes:
-// - Price multipliers: defaults are in the param definition, overrides can be per-model, and client-side/server-side computation shall stay in sync (llms.pricing.ts, openai.responses.parser.ts)
 
-
-// per-family interfaces - above the variants, which use them
-// NOTE: LLM_IF_Tools_WebSearch and LLM_IF_Outputs_Image are auto-implied by llmsAutoImplyInterfaces() from parameterSpecs - no need to add them manually
+// per-family interfaces - above the variants, which use them. LLM_IF_Tools_WebSearch and LLM_IF_Outputs_Image are implied by the
+// parameters (llmsAutoImplyInterfaces)
 const IFS_GPT_AUDIO: DModelInterfaceV1[] = [LLM_IF_OAI_Chat, LLM_IF_Outputs_Audio];
 const IFS_CHAT_MIN: DModelInterfaceV1[] = [LLM_IF_OAI_Chat, LLM_IF_OAI_Vision, LLM_IF_OAI_Fn];
 const IFS_CHAT_CACHE: DModelInterfaceV1[] = [...IFS_CHAT_MIN, LLM_IF_OAI_PromptCaching];
-const IFS_CHAT_CACHE_REASON: DModelInterfaceV1[] = [...IFS_CHAT_CACHE, LLM_IF_OAI_Reasoning];
 // Responses API: reasoning models take a temperature only at effort 'none', where the client lifts LLM_IF_NoTemperature
 const IFS_RESP_CACHE: DModelInterfaceV1[] = [LLM_IF_OAI_Responses, ...IFS_CHAT_CACHE];
 const IFS_RESP_CACHE_REASON: DModelInterfaceV1[] = [...IFS_RESP_CACHE, LLM_IF_OAI_Reasoning, LLM_IF_NoTemperature];
 const IFS_RESP_REASON: DModelInterfaceV1[] = [LLM_IF_OAI_Responses, ...IFS_CHAT_MIN, LLM_IF_OAI_Reasoning, LLM_IF_NoTemperature]; // Pro models: no prompt caching
 
+// the options most Responses rows share
+const PS_RESPONSES = [
+  { paramId: 'llmVndOaiWebSearchContext' },
+  { paramId: 'llmVndOaiVerbosity' },
+  { paramId: 'llmVndOaiImageGeneration' },
+  { paramId: 'llmVndOaiCodeInterpreter' },
+  { paramId: 'llmForceNoStream' },
+] as const satisfies KnownModel['parameterSpecs'];
+
+// GPT-6.2 tiers: no Flex, which 400s pointing to background completion windows (not adopted); Ultrafast at 3x.
+// TODO: 6x from 2027-03-01 - drop the overlay, and the gpt-6.2 branch in _priceMultiplierFromServiceTier
+const PS_TIER_62 = { paramId: 'llmVndOaiServiceTier', enumValues: ['fast', 'ultrafast'], enumOverlayXPrice: { ultrafast: 3 } } as const satisfies NonNullable<KnownModel['parameterSpecs']>[number];
+
+
 // OpenAI Model Variants
 export const hardcodedOpenAIVariants: ModelVariantMap = {
 
-  // GPT-6.3 Astra: persistent reasoning (beta, API-verified 2026-12-11) as a model to pick for a chat. Hidden while in beta.
-  // No effort: persistent reasoning takes its place.
+  // Persistent reasoning as a model to pick for a chat, hidden while the feature is in beta. No effort: persistent reasoning
+  // takes its place.
   'gpt-6.3-astra': {
     idVariant: '::persistent',
     hidden: true,
@@ -39,15 +97,13 @@ export const hardcodedOpenAIVariants: ModelVariantMap = {
     parameterSpecs: [
       { paramId: 'llmVndOaiPersistent', initialValue: '24h', hidden: true }, // factory '24h', not changeable
       { paramId: 'llmVndOaiServiceTier', enumValues: ['fast'] },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
   },
 
-  // GPT-6.2 Astra: Pro reasoning mode, same contract as GPT-6 Astra Pro below (~1.6K input-token scaffold)
+  // Pro variants, on the flagships of 6.2, 6 and 5.6: Pro reasoning mode pinned. The answer arrives whole, and each request adds
+  // input tokens of scaffold at standard rates (sizes in kb/modules/LLM-openai-responses.md). Lower tiers reach Pro mode through
+  // llmVndOaiReasoningMode.
   'gpt-6.2-astra': {
     idVariant: '::pro',
     label: 'GPT-6.2 Astra Pro',
@@ -55,17 +111,11 @@ export const hardcodedOpenAIVariants: ModelVariantMap = {
     parameterSpecs: [
       { paramId: 'llmVndOaiReasoningMode', initialValue: 'pro', hidden: true }, // factory 'pro', not changeable
       { paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'medium' },
-      { paramId: 'llmVndOaiServiceTier', enumValues: ['fast', 'ultrafast'], enumOverlayXPrice: { ultrafast: 3 } }, // TODO: 6x from 2027-03-01 - drop the overlay (and the parser branch)
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      PS_TIER_62,
+      ...PS_RESPONSES,
     ],
   },
 
-  // GPT-6 Astra: Pro reasoning mode, probed live 2026-09-04: the answer streams as one whole delta, ~1.5K input-token scaffold,
-  // orthogonal to effort (low..max), billed at standard rates
   'gpt-6-astra': {
     idVariant: '::pro',
     label: 'GPT-6 Astra Pro',
@@ -74,125 +124,73 @@ export const hardcodedOpenAIVariants: ModelVariantMap = {
       { paramId: 'llmVndOaiReasoningMode', initialValue: 'pro', hidden: true }, // factory 'pro', not changeable
       { paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'medium' },
       { paramId: 'llmVndOaiServiceTier', enumValues: ['flex', 'fast', 'ultrafast'] },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
   },
 
-  // GPT-5.6 Sol: Pro reasoning mode (successor to the standalone '-pro' models - gpt-5.6-pro does not exist),
-  // and reasoning disabled (non-thinking) - both verified live 2026-07-10
   'gpt-5.6-sol': [
     {
       idVariant: '::pro',
       label: 'GPT-5.6 Sol Pro',
-      // Empirical (2026-07-10): answers arrive whole (single terminal SSE delta, like 5.5 Pro, but much faster - ~5s vs ~34s
-      // on a trivial prompt); each request adds ~1.7K billed input tokens of orchestration scaffold; background mode supported.
-      description: 'GPT-5.6 Sol with Pro reasoning mode: performs additional model work for the hardest problems. Answers arrive whole (no incremental streaming) and requests carry a ~1.7K input token overhead, billed at standard GPT-5.6 Sol rates.',
+      description: 'GPT-5.6 Sol with Pro reasoning mode: performs additional model work for the hardest problems. Answers arrive whole (no incremental streaming) and requests carry a ~1.5K input token overhead, billed at standard GPT-5.6 Sol rates.',
       parameterSpecs: [
         { paramId: 'llmVndOaiReasoningMode', initialValue: 'pro', hidden: true }, // factory 'pro', not changeable
         { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'medium' },
         { paramId: 'llmVndOaiServiceTier', enumValues: ['flex', 'fast'] },
-        { paramId: 'llmVndOaiWebSearchContext' },
-        { paramId: 'llmVndOaiVerbosity' },
-        { paramId: 'llmVndOaiImageGeneration' },
-        { paramId: 'llmVndOaiCodeInterpreter' },
-        { paramId: 'llmForceNoStream' },
+        ...PS_RESPONSES,
       ],
     },
     {
       idVariant: '::thinking-none',
       label: 'GPT-5.6 Sol (No-thinking)',
-      hidden: true, // hidden by default as redundant, user can unhide in settings
+      hidden: true, // redundant
       description: 'Supports temperature control for creative applications. GPT-5.6 Sol with reasoning disabled (reasoning_effort=none).',
       interfaces: IFS_RESP_CACHE, // NO LLM_IF_OAI_Reasoning, NO LLM_IF_NoTemperature
       parameterSpecs: [
         { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'none', hidden: true }, // factory 'none', not changeable
         { paramId: 'llmVndOaiServiceTier', enumValues: ['flex', 'fast'] },
-        { paramId: 'llmVndOaiWebSearchContext' },
-        { paramId: 'llmVndOaiVerbosity' },
-        { paramId: 'llmVndOaiImageGeneration' },
-        { paramId: 'llmVndOaiCodeInterpreter' },
-        { paramId: 'llmForceNoStream' },
+        ...PS_RESPONSES,
       ],
     },
   ],
 
-  // NOTE: variants go to each generation's flagship only (5.2/5.4/5.5 minis never got one). Lower tiers reach Pro mode
-  // through llmVndOaiReasoningMode, and temperature through effort 'none' (the client lifts LLM_IF_NoTemperature there).
-  // TODO: the '::thinking-none' variants (5.2 to 5.6 Sol) are then redundant presets: retirement candidates
-
-  // GPT-5.5 with reasoning disabled (non-thinking) - supports temperature control
+  // '::thinking-none' variants, 5.2 to 5.6 Sol: effort pinned to 'none', where the model takes a temperature. Redundant, as the
+  // client lifts LLM_IF_NoTemperature at effort 'none' on the base model: candidates for removal.
   'gpt-5.5-2026-04-23': {
     idVariant: '::thinking-none',
     label: 'GPT-5.5 (No-thinking)',
-    hidden: true, // hidden by default as redundant, user can unhide in settings
+    hidden: true, // redundant
     description: 'Supports temperature control for creative applications. GPT-5.5 with reasoning disabled (reasoning_effort=none).',
     interfaces: IFS_RESP_CACHE, // NO LLM_IF_OAI_Reasoning, NO LLM_IF_NoTemperature
     parameterSpecs: [
       { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh'], initialValue: 'none', hidden: true }, // factory 'none', not changeable
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
   },
 
-  // GPT-5.4 with reasoning disabled (non-thinking) - supports temperature control
   'gpt-5.4-2026-03-05': {
     idVariant: '::thinking-none',
     label: 'GPT-5.4 (No-thinking)',
-    hidden: true, // hidden by default as redundant, user can unhide in settings
+    hidden: true, // redundant
     description: 'Supports temperature control for creative applications. GPT-5.4 with reasoning disabled (reasoning_effort=none).',
     interfaces: IFS_RESP_CACHE, // NO LLM_IF_OAI_Reasoning, NO LLM_IF_NoTemperature
     parameterSpecs: [
       { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh'], initialValue: 'none', hidden: true }, // factory 'none', not changeable
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
   },
 
-  // GPT-5.2 with reasoning disabled (non-thinking) - supports temperature control
-  // Per https://platform.openai.com/docs/guides/latest-model#gpt-5-2-parameter-compatibility
-  // temperature, top_p, logprobs are only supported when reasoning_effort=none
   'gpt-5.2-2025-12-11': {
     idVariant: '::thinking-none',
     label: 'GPT-5.2 (No-thinking)',
-    hidden: true, // hidden by default as redundant, user can unhide in settings
+    hidden: true, // redundant
     description: 'Supports temperature control for creative applications. GPT-5.2 with reasoning disabled (reasoning_effort=none).',
     interfaces: IFS_RESP_CACHE, // NO LLM_IF_OAI_Reasoning, NO LLM_IF_NoTemperature
     parameterSpecs: [
       { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh'], initialValue: 'none', hidden: true }, // factory 'none', not changeable
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
   },
-
-  // GPT-5 with web search enabled by default
-  // 'gpt-5-2025-08-07': {
-  //   idVariant: 'search',
-  //   label: 'GPT-5 + Search',
-  //   description: 'GPT-5 with web search enabled by default for up-to-date information and research.',
-  //   parameterSpecs: [
-  //     // customize this param
-  //     { paramId: 'llmVndOaiWebSearchContext', initialValue: 'medium', hidden: true }, // Search enabled by default
-  //     // copy other params
-  //     { paramId: 'llmVndOaiEffort', enumValues: ['minimal', 'low', 'medium', 'high'] },
-  //     { paramId: 'llmVndOaiRestoreMarkdown' },
-  //     { paramId: 'llmVndOaiVerbosity' },
-  //     { paramId: 'llmVndOaiImageGeneration' },
-  //   ],
-  //   benchmark: { cbaElo: 1442 + 1 }, // +1 from base GPT-5
-  // },
 
 } as const;
 
@@ -201,10 +199,7 @@ export const hardcodedOpenAIVariants: ModelVariantMap = {
 const DEV_DEBUG_OPENAI_MODELS = Release.IsNodeDevBuild; // not in staging to reduce noise
 
 
-// [OpenAI] Known Chat Models
-// https://platform.openai.com/docs/models
-// https://platform.openai.com/docs/pricing
-// pubDate is REQUIRED on every real model entry (same pattern as _ZaiModelDef in zai.models.ts).
+// pubDate is required on every row but the symlinks
 type _OpenAIModelDef = (KnownModel & { pubDate: string }) | KnownLink;
 
 // Web search: $10 / 1K calls on every model, on top of the result tokens (input)
@@ -212,53 +207,8 @@ const OAI_PRICE_TOOLS: NonNullable<ModelDescriptionSchema['chatPrice']>['tools']
 
 export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
 
-  /// GPT-6 series - Astra September 3, 2026; Sol/Luna September 22; 6.1 Sol September 29; 6.1 Terra October 26; 6.2 Astra/Sol November 17; 6.3 Astra December 11
-  // Tiers: Astra (flagship) > Sol > Terra (6.1) > Luna. Tier names carry no fixed rank across generations: Sol was the GPT-5.6
-  // flagship, here it is the middle tier. Ids are the stable pointers (no dated snapshots; bare 'gpt-6', 'gpt-6-terra', 'gpt-6.2' 404).
-  // Reasoning items replay into the same model or a higher tier of the same generation (Luna -> Sol -> Astra, 6.1 Terra -> 6.1 Sol,
-  // 6.2 Sol -> 6.2 Astra); on a downgrade or a generation switch the API silently omits them.
-  // Astra (API-verified at launch: parameter sweep + raw probes):
-  // - 1,050,000 context (922,000 max input) / 128,000 max output / knowledge cutoff Apr 30, 2026; text+image in (vision verified), text out
-  // - reasoning.effort: low|medium|high|xhigh|max (default medium) - 'none' and 'minimal' 400, so no No-thinking variant; reasoning.mode 'pro' works
-  // - temperature/top_p/logprobs 400; reasoning.context 'all_turns', summary auto|concise|detailed, encrypted reasoning items all accepted
-  // - Chat Completions: text only (function tools 400 at every effort); effort low..xhigh there, 'max' is Responses-only
-  // - tools verified: web_search, image_generation, code_interpreter, function calling (auto/required/roundtrip, multi-turn
-  //   with incremental cache writes); 'shell' and 'apply_patch' hosted tools are accepted (not adopted); computer use is the
-  //   new bare `{ type: 'computer' }` tool (no display params; `computer_use_preview` 400): one computer_call carries an
-  //   `actions[]` batch (screenshot, click, type, keypress), the screenshot returns as computer_call_output.output, no
-  //   current_url - not adopted; file_search, skills, mcp, tool_search not probed
-  // - multi-step hosted loops (reasoning + search + code + search + text in one turn) stream strictly serial with contiguous
-  //   sequence numbers; the AIX parser metrics match the wire usage. Image generation tokens live in tool_usage.image_gen,
-  //   outside usage.output_tokens - not priced by the parser (pre-existing, same on 5.6)
-  // - service_tier flex|fast echoed as served ('priority' still accepted, served as 'fast'; 'auto' serves 'default'); 'ultrafast'
-  //   (Astra and 6.1 Sol, 6x, Responses only) echoes 'ultrafast' - rejected with 400 'Invalid service_tier argument' on Sol,
-  //   Luna, 5.6 Sol and on Chat Completions
-  // - caching: implicit, 24h retention forced ('in_memory' 400); usage reports cache_write_tokens on a cold >=1K prompt, cached_tokens on replay
-  // - priced: 272K tier, 1.25x cache write, $10/1K web search; Flex/Fast/Ultrafast via llmVndOaiServiceTier. Tier switch, cache read/write
-  //   above 272K and cache carry-over across the boundary verified live (198K/297K runs), app cost equal to the hand calculation
-  // Sol and Luna: same contract as Astra except
-  // - effort adds 'none' (none..max; 'minimal' 400); temperature/top_p/logprobs only at 'none'; cutoffs Apr 20 / May 18, 2026
-  // - Chat Completions: effort none..xhigh, function tools only at 'none'
-  // 6.1 Sol (API-verified 2026-09-29): Astra's contract at Sol prices - effort low..max ('none' and 'minimal' 400, so no temperature
-  // at any effort), cached input 5% of input (vs 10% on 6 Sol), cutoff Apr 30, 2026; Chat Completions effort low..xhigh, function
-  // tools 400 at every effort.
-  // 6.1 Terra: effort none..max, temperature 0..2 at 'none', Pro mode, verbosity and function roundtrips verified 2026-10-26.
-  // Streaming, code interpreter and Flex/Fast work; Ultrafast fails inside the stream. Cache reads cost 5% of input.
-  // 6.2 Astra and 6.2 Sol: 6.1 Sol's contract (effort low..max, no temperature, Chat Completions effort low..xhigh without function
-  // tools, cache reads 5% of input) except Flex 400s ("use background completion windows", not adopted); Ultrafast bills 3x through
-  // 2027-02-28, 6x after. Cutoffs May 18 / Jun 1, 2026.
-  // 6.3 Astra (API-verified 2026-12-11): 6.2 Astra's contract, sizes and prices (effort low..max, no temperature, Fast echoed
-  // 'fast', Chat Completions effort low..xhigh without function tools), cutoff May 18, 2026, except: `reasoning.mode` 400s (no Pro
-  // mode), Ultrafast 400s. New, accepted only by 6.3 Astra and its Healthcare configuration: persistent reasoning (beta,
-  // llmVndOaiPersistent, see kb/modules/LLM-openai-responses.md); not adopted: audio input (`input_audio` parts), the `video_read` tool.
-  // No other 6.3 tier is published: see _inferOpenAITieredModel.
-  // Multi-agent (beta header `responses_multi_agent=v1`, also on GPT-5.6) - not adopted. GPT-6.1 Astra was pulled before launch.
-  // Shipped with GPT-6, accepted on every tier but not adopted: async tool calling (`async: true` on tools; the function_call item
-  // echoes `async: true` and the model answers before the result), `configuration_update` input items (change effort mid-conversation,
-  // cache prefix intact), `prompt_cache_options.ttl` '30m' or '12h' (2026-10-20, 2.5x write; AIX omits it, so writes bill at the 30m 1.25x).
-  // Not probed: mid-turn steering over WebSockets, asynchronous misalignment monitoring (can stop a conversation for review).
+  /// GPT-6
 
-  // GPT-6.3 Astra - flagship - https://developers.openai.com/api/docs/models/gpt-6.3-astra
   {
     idPrefix: 'gpt-6.3-astra',
     label: 'GPT-6.3 Astra',
@@ -270,13 +220,9 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     parameterSpecs: [
       { paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'medium' },
       { paramId: 'llmVndOaiPersistent' }, // off unless picked: the top entry of the effort picker
-      { paramId: 'llmVndOaiServiceTier', enumValues: ['fast'] }, // no Flex, no Ultrafast
-      // no llmVndOaiReasoningMode: Pro mode is not supported
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      { paramId: 'llmVndOaiServiceTier', enumValues: ['fast'] },
+      // no llmVndOaiReasoningMode: Pro mode 400s
+      ...PS_RESPONSES,
     ],
     chatPrice: {
       input: [{ upTo: 272000, price: 8 }, { upTo: null, price: 16 }],
@@ -287,24 +233,19 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     benchmark: { cbaElo: 1549 }, // gpt-6.3-astra-max
   },
 
-  // GPT-6.2 Astra - GPT-6.2 flagship
   {
     idPrefix: 'gpt-6.2-astra',
     label: 'GPT-6.2 Astra',
     pubDate: '20261117',
-    description: 'Most capable OpenAI model, for the hardest projects from start to finish: building and revising software, computer use, and document work. Reasoning always on. 1M token context.',
+    description: 'Previous Astra flagship, the last with Pro reasoning mode and Ultrafast: building and revising software, computer use, and document work. Reasoning always on. 1M token context.',
     contextWindow: 1050000,
     maxCompletionTokens: 128000,
     interfaces: IFS_RESP_CACHE_REASON,
     parameterSpecs: [
       { paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'medium' },
-      { paramId: 'llmVndOaiServiceTier', enumValues: ['fast', 'ultrafast'], enumOverlayXPrice: { ultrafast: 3 } }, // TODO: 6x from 2027-03-01 - drop the overlay (and the parser branch)
+      PS_TIER_62,
       { paramId: 'llmVndOaiReasoningMode' },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
     chatPrice: {
       input: [{ upTo: 272000, price: 8 }, { upTo: null, price: 16 }],
@@ -315,7 +256,6 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     benchmark: { cbaElo: 1461 }, // gpt-6.2-astra-max
   },
 
-  // GPT-6.2 Sol - balanced
   {
     idPrefix: 'gpt-6.2-sol',
     label: 'GPT-6.2 Sol',
@@ -326,13 +266,9 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     interfaces: IFS_RESP_CACHE_REASON,
     parameterSpecs: [
       { paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'medium' },
-      { paramId: 'llmVndOaiServiceTier', enumValues: ['fast', 'ultrafast'], enumOverlayXPrice: { ultrafast: 3 } }, // TODO: 6x from 2027-03-01 - drop the overlay (and the parser branch)
+      PS_TIER_62,
       { paramId: 'llmVndOaiReasoningMode' },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
     chatPrice: {
       input: [{ upTo: 272000, price: 2 }, { upTo: null, price: 4 }],
@@ -343,7 +279,6 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     benchmark: { cbaElo: 1466 }, // gpt-6.2-sol-max
   },
 
-  // GPT-6 Astra - GPT-6 flagship
   {
     idPrefix: 'gpt-6-astra',
     label: 'GPT-6 Astra',
@@ -356,13 +291,9 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
       { paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'medium' },
       { paramId: 'llmVndOaiServiceTier', enumValues: ['flex', 'fast', 'ultrafast'] },
       { paramId: 'llmVndOaiReasoningMode' },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
-    chatPrice: { // >272K input tokens: the full request bills at 2x input/cache, 1.5x output
+    chatPrice: {
       input: [{ upTo: 272000, price: 10 }, { upTo: null, price: 20 }],
       output: [{ upTo: 272000, price: 50 }, { upTo: null, price: 75 }],
       cache: { read: [{ upTo: 272000, price: 1 }, { upTo: null, price: 2 }], write: [{ upTo: 272000, price: 12.5 }, { upTo: null, price: 25 }] },
@@ -371,7 +302,6 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     benchmark: { cbaElo: 1478 }, // gpt-6-astra-max
   },
 
-  // GPT-6.1 Sol - balanced, near-Astra
   {
     idPrefix: 'gpt-6.1-sol',
     label: 'GPT-6.1 Sol',
@@ -384,11 +314,7 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
       { paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'medium' },
       { paramId: 'llmVndOaiServiceTier', enumValues: ['flex', 'fast', 'ultrafast'] },
       { paramId: 'llmVndOaiReasoningMode' },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
     chatPrice: {
       input: [{ upTo: 272000, price: 2 }, { upTo: null, price: 4 }],
@@ -399,7 +325,6 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     benchmark: { cbaElo: 1482 }, // gpt-6.1-sol-max
   },
 
-  // GPT-6.1 Terra - https://developers.openai.com/api/docs/models/gpt-6.1-terra
   {
     idPrefix: 'gpt-6.1-terra',
     label: 'GPT-6.1 Terra',
@@ -412,11 +337,7 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
       { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'medium' },
       { paramId: 'llmVndOaiServiceTier', enumValues: ['flex', 'fast'] },
       { paramId: 'llmVndOaiReasoningMode' },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
     chatPrice: {
       input: [{ upTo: 272000, price: 1 }, { upTo: null, price: 2 }],
@@ -427,7 +348,6 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     benchmark: { cbaElo: 1473 }, // gpt-6.1-terra-max
   },
 
-  // GPT-6 Sol - balanced
   {
     idPrefix: 'gpt-6-sol',
     label: 'GPT-6 Sol',
@@ -440,11 +360,7 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
       { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'medium' },
       { paramId: 'llmVndOaiServiceTier', enumValues: ['flex', 'fast'] },
       { paramId: 'llmVndOaiReasoningMode' },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
     chatPrice: {
       input: [{ upTo: 272000, price: 2 }, { upTo: null, price: 4 }],
@@ -455,7 +371,6 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     benchmark: { cbaElo: 1459 }, // gpt-6-sol-max
   },
 
-  // GPT-6 Luna - fast & affordable
   {
     idPrefix: 'gpt-6-luna',
     label: 'GPT-6 Luna',
@@ -468,11 +383,7 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
       { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'medium' },
       { paramId: 'llmVndOaiServiceTier', enumValues: ['flex', 'fast'] },
       { paramId: 'llmVndOaiReasoningMode' },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
     chatPrice: {
       input: [{ upTo: 272000, price: 0.1 }, { upTo: null, price: 0.2 }],
@@ -483,12 +394,10 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     benchmark: { cbaElo: 1441 }, // gpt-6-luna-max
   },
 
-  // Healthcare configurations: the base model with a harness tailored to clinical questions; web search queries a dedicated
-  // index of medical sources. Base rates (promotional through at least 2026-12-31) and base contract, except tiers: Standard
-  // and Fast only (flex and ultrafast 400). No model pages, so sizes are the base's. 6 Astra and 6.1 Sol Healthcare list no
-  // cache-write rate although the API reports cache_write_tokens: write omitted (bills as input).
-  // 6.3 Astra, 6.1 Terra and 6 Luna Healthcare (2026-12-11, API-verified): Fast is accepted but served and echoed as 'default'
-  // (the pricing page lists Fast rates), so no service tier is exposed; Pro mode as on the base (6.3 Astra none).
+  // Healthcare configurations: the base model with a harness for clinical questions, and web search over an index of medical
+  // sources. The base's contract and sizes (no model pages), at the base's rates, promotional through at least 2026-12-31: check
+  // them in January. Tiers: Standard and Fast only, Flex and Ultrafast 400. 6 Astra and 6.1 Sol Healthcare list no cache-write
+  // rate although the API reports cache_write_tokens: write omitted, so it bills as input.
   {
     hidden: true, // specialized configuration
     idPrefix: 'gpt-6.3-astra-healthcare',
@@ -501,11 +410,8 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     parameterSpecs: [
       { paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'medium' },
       { paramId: 'llmVndOaiPersistent' },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      { paramId: 'llmVndOaiServiceTier', enumValues: ['fast'] },
+      ...PS_RESPONSES,
     ],
     chatPrice: {
       input: [{ upTo: 272000, price: 8 }, { upTo: null, price: 16 }],
@@ -527,11 +433,7 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
       { paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'medium' },
       { paramId: 'llmVndOaiServiceTier', enumValues: ['fast'] },
       { paramId: 'llmVndOaiReasoningMode' },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
     chatPrice: {
       input: [{ upTo: 272000, price: 8 }, { upTo: null, price: 16 }],
@@ -553,11 +455,7 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
       { paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'medium' },
       { paramId: 'llmVndOaiServiceTier', enumValues: ['fast'] },
       { paramId: 'llmVndOaiReasoningMode' },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
     chatPrice: {
       input: [{ upTo: 272000, price: 2 }, { upTo: null, price: 4 }],
@@ -579,11 +477,7 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
       { paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'medium' },
       { paramId: 'llmVndOaiServiceTier', enumValues: ['fast'] },
       { paramId: 'llmVndOaiReasoningMode' },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
     chatPrice: {
       input: [{ upTo: 272000, price: 10 }, { upTo: null, price: 20 }],
@@ -605,11 +499,7 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
       { paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'medium' },
       { paramId: 'llmVndOaiServiceTier', enumValues: ['fast'] },
       { paramId: 'llmVndOaiReasoningMode' },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
     chatPrice: {
       input: [{ upTo: 272000, price: 2 }, { upTo: null, price: 4 }],
@@ -629,12 +519,9 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     interfaces: IFS_RESP_CACHE_REASON,
     parameterSpecs: [
       { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'medium' },
+      { paramId: 'llmVndOaiServiceTier', enumValues: ['fast'] },
       { paramId: 'llmVndOaiReasoningMode' },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
     chatPrice: {
       input: [{ upTo: 272000, price: 1 }, { upTo: null, price: 2 }],
@@ -654,12 +541,9 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     interfaces: IFS_RESP_CACHE_REASON,
     parameterSpecs: [
       { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'medium' },
+      { paramId: 'llmVndOaiServiceTier', enumValues: ['fast'] },
       { paramId: 'llmVndOaiReasoningMode' },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
     chatPrice: {
       input: [{ upTo: 272000, price: 0.1 }, { upTo: null, price: 0.2 }],
@@ -670,31 +554,12 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
   },
 
 
-  /// GPT-5.6 series - Announced June 26, 2026 (limited preview); GA on the API July 9, 2026 (tier pointers listed on /v1/models)
-  // Naming: the number is the generation, the name the tier (here Sol flagship, Terra balanced, Luna cost).
-  // Model IDs are the stable tier pointers - no dated snapshots (OpenAI: tiers "advance on their own cadence"); the
-  // 'gpt-5.6' alias routes to Sol (docs-official; not yet listed - the symLink below activates if/when it appears).
-  // Verified live 2026-07-10 (API probes + official model pages), identical across all three tiers:
-  // - 1,050,000 context window / 128,000 max output tokens / knowledge cutoff Feb 16, 2026
-  // - reasoning.effort: none|low|medium|high|xhigh|max ('max' is new, #1159; 'minimal' rejected; no 'ultra' - earlier preview note was wrong)
-  // - reasoning.mode: standard|pro (#1158) - 'pro' replaces the standalone '-pro' models (gpt-5.6-pro does not exist);
-  //   orthogonal to effort (works with none..max), streams, takes summary=detailed; billed at standard token rates
-  // - temperature/top_p only with effort=none; verbosity low|medium|high; web_search/code_interpreter/image_generation all work
-  // ADOPTED 2026-07-30: retained reasoning - the adapter hardwires reasoning.context 'all_turns' on gpt-5.4+
-  // (no user parameter; the lever is the Reasoning row of the AI content policies). API-verified: 5.4+ incl. mini/nano/pro
-  // accept it, 5.3-codex and older 400 on it; only consumed reasoning items are billed, and old items or another
-  // family's (5.6 vs 6) are omitted for free, so replaying full reasoning history never errors. Also adopted: assistant message
-  // 'phase' (commentary|final_answer), captured/replayed via _vnd.openai.phase on text fragments.
-  // NOT yet adopted (shipped Jul 9 alongside 5.6, per API changelog): programmatic tool calling, explicit
-  // prompt-cache controls, image detail 'original'.
-  // PRICING: implicit caching writes every cold prompt at 1.25x (cache.write); >272K input bills the full request at
-  // 2x input/cache and 1.5x output; web search $10/1K; Flex 0.5x / Fast 2x via llmVndOaiServiceTier.
+  /// GPT-5.6 - pubDate is the API launch: June 26 was a limited partner preview
 
-  // GPT-5.6 Sol - flagship
   {
     idPrefix: 'gpt-5.6-sol',
     label: 'GPT-5.6 Sol',
-    pubDate: '20260709', // API GA (Jun 26 was the limited partner preview)
+    pubDate: '20260709',
     description: 'Flagship GPT-5.6 tier, for agentic coding, science, and cybersecurity. 1M token context.',
     contextWindow: 1050000,
     maxCompletionTokens: 128000,
@@ -703,11 +568,7 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
       { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'medium' },
       { paramId: 'llmVndOaiServiceTier', enumValues: ['flex', 'fast'] },
       { paramId: 'llmVndOaiReasoningMode' },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
     chatPrice: {
       input: [{ upTo: 272000, price: 5 }, { upTo: null, price: 10 }],
@@ -718,11 +579,10 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     benchmark: { cbaElo: 1485 }, // gpt-5.6-sol-xhigh
   },
 
-  // GPT-5.6 Terra - balanced
   {
     idPrefix: 'gpt-5.6-terra',
     label: 'GPT-5.6 Terra',
-    pubDate: '20260709', // API GA (Jun 26 was the limited partner preview)
+    pubDate: '20260709',
     description: 'Balanced model for efficient, high-volume everyday work. Competitive with GPT-5.5 at a fraction of the cost. 1M token context.',
     contextWindow: 1050000,
     maxCompletionTokens: 128000,
@@ -731,13 +591,9 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
       { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'medium' },
       { paramId: 'llmVndOaiServiceTier', enumValues: ['flex', 'fast'] },
       { paramId: 'llmVndOaiReasoningMode' },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
-    chatPrice: { // 2026-07-30: -20%
+    chatPrice: {
       input: [{ upTo: 272000, price: 2 }, { upTo: null, price: 4 }],
       output: [{ upTo: 272000, price: 12 }, { upTo: null, price: 18 }],
       cache: { read: [{ upTo: 272000, price: 0.2 }, { upTo: null, price: 0.4 }], write: [{ upTo: 272000, price: 2.5 }, { upTo: null, price: 5 }] },
@@ -746,26 +602,21 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     benchmark: { cbaElo: 1468 }, // gpt-5.6-terra-xhigh
   },
 
-  // GPT-5.6 Luna - fast & affordable
   {
     idPrefix: 'gpt-5.6-luna',
     label: 'GPT-5.6 Luna',
-    pubDate: '20260709', // API GA (Jun 26 was the limited partner preview)
+    pubDate: '20260709',
     description: 'Fastest, most affordable GPT-5.6 model for high-volume work. Strong capability at the lowest cost in the family. 1M token context.',
-    contextWindow: 1050000, // official model page - same 1M-class as Sol/Terra (earlier 400K assumption was wrong)
+    contextWindow: 1050000,
     maxCompletionTokens: 128000,
     interfaces: IFS_RESP_CACHE_REASON,
     parameterSpecs: [
       { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], initialValue: 'medium' },
       { paramId: 'llmVndOaiServiceTier', enumValues: ['flex', 'fast'] },
       { paramId: 'llmVndOaiReasoningMode' },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
-    chatPrice: { // 2026-07-30: -80%
+    chatPrice: {
       input: [{ upTo: 272000, price: 0.2 }, { upTo: null, price: 0.4 }],
       output: [{ upTo: 272000, price: 1.2 }, { upTo: null, price: 1.8 }],
       cache: { read: [{ upTo: 272000, price: 0.02 }, { upTo: null, price: 0.04 }], write: [{ upTo: 272000, price: 0.25 }, { upTo: null, price: 0.5 }] },
@@ -776,35 +627,32 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
   {
     idPrefix: 'gpt-5.6',
     label: 'GPT-5.6',
-    symLink: 'gpt-5.6-sol', // official alias: "gpt-5.6 routes requests to GPT-5.6 Sol" - generation works (probed 2026-08-17) but still absent from /v1/models, so this stays dormant
+    symLink: 'gpt-5.6-sol', // OpenAI's alias: it answers as Sol, and is not listed
   },
 
 
-  /// ChatGPT Instant - version-less rolling pointer to the Instant model currently served in ChatGPT.
-  // No snapshots: OpenAI re-points it in place without notice (last moved 2026-11-24). Replaces the per-generation
-  // 'gpt-5.x-chat-latest' ids, which are all shut down. Priced at $5 in / $30 out per 1M.
+  /// ChatGPT Instant
   {
     idPrefix: 'chat-latest',
     label: 'ChatGPT Instant',
-    pubDate: '20260505', // API changelog 2026-05-05: "Released `chat-latest` snapshot which points to the latest Instant model currently used in ChatGPT"
-    description: 'Points to the Instant model currently used in ChatGPT. Updated in place without notice - OpenAI recommends GPT-6.2 Astra for production.',
+    pubDate: '20260505',
+    description: 'Points to the Instant model currently used in ChatGPT. Updated in place without notice - OpenAI recommends GPT-6.3 Astra for production.',
     contextWindow: 400000,
     maxCompletionTokens: 128000,
     interfaces: [...IFS_RESP_CACHE, LLM_IF_NoTemperature],
     parameterSpecs: [
-      // no effort/verbosity: both accept only 'medium', and responses carry 0 reasoning tokens (probed 2026-08-17)
+      // no effort, no verbosity: both take 'medium' only, and it spends no reasoning tokens
       { paramId: 'llmVndOaiWebSearchContext' },
       { paramId: 'llmVndOaiImageGeneration' },
       { paramId: 'llmVndOaiCodeInterpreter' },
     ],
     chatPrice: { input: 5, cache: { read: 0.5 }, output: 30, tools: OAI_PRICE_TOOLS },
-    // benchmark: not measurable - the pointer moves under a stable id
+    // no benchmark: the pointer moves
   },
 
 
-  /// GPT-5.5 series - Released April 23, 2026
+  /// GPT-5.5
 
-  // GPT-5.5
   {
     idPrefix: 'gpt-5.5-2026-04-23',
     label: 'GPT-5.5',
@@ -814,13 +662,9 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     maxCompletionTokens: 128000,
     interfaces: IFS_RESP_CACHE_REASON,
     parameterSpecs: [
-      { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh'], initialValue: 'medium' }, // medium is the new default for 5.5
+      { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh'], initialValue: 'medium' },
       { paramId: 'llmVndOaiServiceTier', enumValues: ['flex', 'fast'], enumOverlayXPrice: { fast: 2.5 } }, // Fast $12.50/$75 vs Standard $5/$30
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
     chatPrice: {
       input: [{ upTo: 272000, price: 5 }, { upTo: null, price: 10 }],
@@ -836,24 +680,22 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     symLink: 'gpt-5.5-2026-04-23',
   },
 
-  // GPT-5.5 Pro
   {
     idPrefix: 'gpt-5.5-pro-2026-04-23',
     label: 'GPT-5.5 Pro',
     pubDate: '20260423',
     description: 'Most capable model for complex tasks. Uses more compute for smarter, more precise responses on the hardest problems.',
     contextWindow: 1050000,
-    maxCompletionTokens: 128000, // official docs: 128K max output (272K is the long-context pricing threshold, not output limit)
+    maxCompletionTokens: 128000,
     interfaces: IFS_RESP_REASON,
     parameterSpecs: [
-      { paramId: 'llmVndOaiEffort', enumValues: ['medium', 'high', 'xhigh'] }, // Pro: no low/none
+      { paramId: 'llmVndOaiEffort', enumValues: ['medium', 'high', 'xhigh'] },
       { paramId: 'llmVndOaiWebSearchContext' },
       { paramId: 'llmVndOaiVerbosity' },
       { paramId: 'llmVndOaiImageGeneration' },
       { paramId: 'llmForceNoStream' },
     ],
     chatPrice: { input: [{ upTo: 272000, price: 30 }, { upTo: null, price: 60 }], output: [{ upTo: 272000, price: 180 }, { upTo: null, price: 270 }], tools: OAI_PRICE_TOOLS },
-    // benchmark: TBD
   },
   {
     idPrefix: 'gpt-5.5-pro',
@@ -862,9 +704,8 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
   },
 
 
-  /// GPT-5.4 series - Released March 5, 2026
+  /// GPT-5.4
 
-  // GPT-5.4
   {
     idPrefix: 'gpt-5.4-2026-03-05',
     label: 'GPT-5.4',
@@ -876,11 +717,7 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     parameterSpecs: [
       { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh'], initialValue: 'medium' },
       { paramId: 'llmVndOaiServiceTier', enumValues: ['flex', 'fast'] },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      ...PS_RESPONSES,
     ],
     chatPrice: {
       input: [{ upTo: 272000, price: 2.5 }, { upTo: null, price: 5 }],
@@ -896,14 +733,13 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     symLink: 'gpt-5.4-2026-03-05',
   },
 
-  // GPT-5.4 Pro
   {
     idPrefix: 'gpt-5.4-pro-2026-03-05',
     label: 'GPT-5.4 Pro',
     pubDate: '20260305',
     description: 'Most capable model for complex tasks. Uses more compute for smarter, more precise responses on difficult problems.',
     contextWindow: 1050000,
-    maxCompletionTokens: 128000, // official docs: 128K max output (272K is the long-context pricing threshold, not output limit)
+    maxCompletionTokens: 128000,
     interfaces: IFS_RESP_REASON,
     parameterSpecs: [
       { paramId: 'llmVndOaiEffort', enumValues: ['medium', 'high', 'xhigh'] },
@@ -913,7 +749,6 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
       { paramId: 'llmForceNoStream' },
     ],
     chatPrice: { input: [{ upTo: 272000, price: 30 }, { upTo: null, price: 60 }], output: [{ upTo: 272000, price: 180 }, { upTo: null, price: 270 }], tools: OAI_PRICE_TOOLS },
-    // benchmark: TBD
   },
   {
     idPrefix: 'gpt-5.4-pro',
@@ -921,7 +756,6 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     symLink: 'gpt-5.4-pro-2026-03-05',
   },
 
-  // GPT-5.4 Mini - Released March 17, 2026
   {
     idPrefix: 'gpt-5.4-mini-2026-03-17',
     label: 'GPT-5.4 Mini',
@@ -932,11 +766,8 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     interfaces: IFS_RESP_CACHE_REASON,
     parameterSpecs: [
       { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh'], initialValue: 'medium' },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      { paramId: 'llmVndOaiServiceTier', enumValues: ['flex', 'fast'] },
+      ...PS_RESPONSES,
     ],
     chatPrice: { input: 0.75, cache: { read: 0.075 }, output: 4.5, tools: OAI_PRICE_TOOLS },
     benchmark: { cbaElo: 1447 }, // gpt-5.4-mini-high
@@ -947,9 +778,8 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     symLink: 'gpt-5.4-mini-2026-03-17',
   },
 
-  // GPT-5.4 Nano - Released March 17, 2026
   {
-    hidden: true, // deprecated Oct 1, 2026, shutdown 2027-04-01
+    hidden: true, // deprecated
     idPrefix: 'gpt-5.4-nano-2026-03-17',
     label: 'GPT-5.4 Nano [Deprecated]',
     pubDate: '20260317',
@@ -960,11 +790,8 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     interfaces: IFS_RESP_CACHE_REASON,
     parameterSpecs: [
       { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh'], initialValue: 'medium' },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      { paramId: 'llmVndOaiServiceTier', enumValues: ['flex'] }, // Fast is accepted and served as 'default'
+      ...PS_RESPONSES,
     ],
     chatPrice: { input: 0.2, cache: { read: 0.02 }, output: 1.25, tools: OAI_PRICE_TOOLS },
     benchmark: { cbaElo: 1401 }, // gpt-5.4-nano-high
@@ -976,40 +803,34 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
   },
 
 
-  /// GPT-5.3 series
+  /// GPT-5.3
 
-  // GPT-5.3 Codex - Released February 5, 2026
   {
-    hidden: true, // deprecated Oct 1, 2026, shutdown 2027-04-01
+    hidden: true, // deprecated
     idPrefix: 'gpt-5.3-codex',
     label: 'GPT-5.3 Codex [Deprecated]',
     pubDate: '20260205',
     isLegacy: true,
-    description: '[Use: GPT-6 Sol - Shut down: 2027-04-01] Most capable agentic coding model. Combines frontier coding performance of GPT-5.2-Codex with reasoning and professional knowledge of GPT-5.2. ~25% faster.',
+    description: '[Use: GPT-6.2 Sol - Shut down: 2027-04-01] Most capable agentic coding model. Combines frontier coding performance of GPT-5.2-Codex with reasoning and professional knowledge of GPT-5.2. ~25% faster.',
     contextWindow: 400000,
     maxCompletionTokens: 128000,
     interfaces: IFS_RESP_CACHE_REASON,
     parameterSpecs: [
       { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh'] },
+      { paramId: 'llmVndOaiServiceTier', enumValues: ['fast'] }, // Flex 400s
       { paramId: 'llmVndOaiWebSearchContext' },
       { paramId: 'llmVndOaiVerbosity' },
       { paramId: 'llmVndOaiImageGeneration' },
       { paramId: 'llmForceNoStream' },
     ],
     chatPrice: { input: 1.75, cache: { read: 0.175 }, output: 14, tools: OAI_PRICE_TOOLS },
-    // benchmark: TBD
   },
 
-  // GPT-5.3 Codex Spark: removed, no longer returned by API (was ChatGPT Pro / design-partner only)
 
-  // GPT-5.3 Chat Latest: removed, shut down August 10, 2026 (404 deprecated on OpenAI, 'No endpoints found' on OpenRouter - probed 2026-08-17)
+  /// GPT-5.2
 
-
-  /// GPT-5.2 series - Released December 11, 2025
-
-  // GPT-5.2
   {
-    hidden: true, // superseded by GPT-5.4/5.5
+    hidden: true, // superseded
     idPrefix: 'gpt-5.2-2025-12-11',
     label: 'GPT-5.2',
     pubDate: '20251211',
@@ -1018,27 +839,22 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     maxCompletionTokens: 128000,
     interfaces: IFS_RESP_CACHE_REASON,
     parameterSpecs: [
-      { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh'], initialValue: 'medium' /* our decision: set to medium to have thinking - clones can set to 'none' to have temperature */ },
-      { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh'], initialValue: 'medium' }, // our choice, for thinking: 'none' gives a temperature
+      { paramId: 'llmVndOaiServiceTier', enumValues: ['flex', 'fast'] },
+      ...PS_RESPONSES,
     ],
     chatPrice: { input: 1.75, cache: { read: 0.175 }, output: 14, tools: OAI_PRICE_TOOLS },
     benchmark: { cbaElo: 1437 }, // gpt-5.2-high
   },
   {
-    hidden: true, // superseded by GPT-5.4/5.5
+    hidden: true, // superseded
     idPrefix: 'gpt-5.2',
     label: 'GPT-5.2',
     symLink: 'gpt-5.2-2025-12-11',
   },
 
-  // GPT-5.2 Codex - dead on OpenAI (shut down 2026-07-23, deny-listed below), but the def is kept:
-  // OpenRouter still serves it via Azure (llmOrtOaiLookup needs it) - probed alive 2026-08-06
   {
-    hidden: true, // dead on OpenAI direct; reachable via OpenRouter (Azure)
+    hidden: true, // shut down at OpenAI, served by OpenRouter
     idPrefix: 'gpt-5.2-codex',
     label: 'GPT-5.2 Codex [Deprecated]',
     pubDate: '20251211',
@@ -1054,20 +870,16 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
       { paramId: 'llmVndOaiImageGeneration' },
     ],
     chatPrice: { input: 1.75, cache: { read: 0.175 }, output: 14, tools: OAI_PRICE_TOOLS },
-    // benchmark: TBD
   },
 
-  // GPT-5.2 Chat Latest: removed, shut down August 10, 2026 (dead on OpenAI and OpenRouter - probed 2026-08-17)
-
-  // GPT-5.2 Pro
   {
-    hidden: true, // superseded by GPT-5.4/5.5 Pro
+    hidden: true, // superseded
     idPrefix: 'gpt-5.2-pro-2025-12-11',
     label: 'GPT-5.2 Pro',
     pubDate: '20251211',
     description: 'Smartest and most trustworthy option for difficult questions. Uses more compute for harder thinking on complex domains like programming.',
     contextWindow: 400000,
-    maxCompletionTokens: 128000, // official docs: 128K max output (272K is input limit within 400K context)
+    maxCompletionTokens: 128000,
     interfaces: IFS_RESP_REASON,
     parameterSpecs: [
       { paramId: 'llmVndOaiEffort', enumValues: ['medium', 'high', 'xhigh'] },
@@ -1077,52 +889,44 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
       { paramId: 'llmForceNoStream' },
     ],
     chatPrice: { input: 21, output: 168, tools: OAI_PRICE_TOOLS },
-    // benchmark: TBD
   },
   {
-    hidden: true, // superseded by GPT-5.4/5.5 Pro
+    hidden: true, // superseded
     idPrefix: 'gpt-5.2-pro',
     label: 'GPT-5.2 Pro',
     symLink: 'gpt-5.2-pro-2025-12-11',
   },
 
 
-  /// GPT-5.1 series - Released November 13, 2025
+  /// GPT-5.1
 
-  // GPT-5.1
   {
-    hidden: true, // deprecated Oct 1, 2026, shutdown 2027-04-01
+    hidden: true, // deprecated
     idPrefix: 'gpt-5.1-2025-11-13',
     label: 'GPT-5.1 [Deprecated]',
     pubDate: '20251113',
     isLegacy: true,
-    description: '[Use: GPT-6 Sol - Shut down: 2027-04-01] The best model for coding and agentic tasks with configurable reasoning effort.',
+    description: '[Use: GPT-6.2 Sol - Shut down: 2027-04-01] The best model for coding and agentic tasks with configurable reasoning effort.',
     contextWindow: 400000,
     maxCompletionTokens: 128000,
     interfaces: IFS_RESP_CACHE_REASON,
     parameterSpecs: [
-      { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high'] }, { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' },
-      { paramId: 'llmVndOaiImageGeneration' },
-      { paramId: 'llmVndOaiCodeInterpreter' },
-      { paramId: 'llmForceNoStream' },
+      { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high'] },
+      { paramId: 'llmVndOaiServiceTier', enumValues: ['flex', 'fast'] },
+      ...PS_RESPONSES,
     ],
     chatPrice: { input: 1.25, cache: { read: 0.125 }, output: 10, tools: OAI_PRICE_TOOLS },
     benchmark: { cbaElo: 1455 }, // gpt-5.1-high
   },
   {
-    hidden: true, // superseded by GPT-5.4/5.5
+    hidden: true, // superseded
     idPrefix: 'gpt-5.1',
     label: 'GPT-5.1',
     symLink: 'gpt-5.1-2025-11-13',
   },
 
-  // GPT-5.1 Chat Latest: removed, shut down July 23, 2026 (dead on OpenRouter too - 'No endpoints found', probed 2026-08-06)
-
-  // GPT-5.1 Codex Max / Codex / Codex Mini - dead on OpenAI (shut down 2026-07-23, deny-listed below), but
-  // the defs are kept: OpenRouter still serves all three via Azure (llmOrtOaiLookup) - probed alive 2026-08-06
   {
-    hidden: true, // dead on OpenAI direct; reachable via OpenRouter (Azure)
+    hidden: true, // shut down at OpenAI, served by OpenRouter
     idPrefix: 'gpt-5.1-codex-max',
     label: 'GPT-5.1 Codex Max [Deprecated]',
     pubDate: '20251119',
@@ -1138,10 +942,9 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
       { paramId: 'llmForceNoStream' },
     ],
     chatPrice: { input: 1.25, cache: { read: 0.125 }, output: 10, tools: OAI_PRICE_TOOLS },
-    // benchmark: TBD
   },
   {
-    hidden: true, // dead on OpenAI direct; reachable via OpenRouter (Azure)
+    hidden: true, // shut down at OpenAI, served by OpenRouter
     idPrefix: 'gpt-5.1-codex-mini',
     label: 'GPT-5.1 Codex Mini [Deprecated]',
     pubDate: '20251113',
@@ -1151,16 +954,15 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     maxCompletionTokens: 128000,
     interfaces: IFS_RESP_CACHE_REASON,
     parameterSpecs: [
-      { paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high'] }, // low, medium, high (no minimal)
+      { paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high'] },
       { paramId: 'llmVndOaiWebSearchContext' },
       { paramId: 'llmVndOaiImageGeneration' },
       { paramId: 'llmForceNoStream' },
     ],
     chatPrice: { input: 0.25, cache: { read: 0.025 }, output: 2, tools: OAI_PRICE_TOOLS },
-    // benchmark: TBD
   },
   {
-    hidden: true, // dead on OpenAI direct; reachable via OpenRouter (Azure)
+    hidden: true, // shut down at OpenAI, served by OpenRouter
     idPrefix: 'gpt-5.1-codex',
     label: 'GPT-5.1 Codex [Deprecated]',
     pubDate: '20251113',
@@ -1170,74 +972,62 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     maxCompletionTokens: 128000,
     interfaces: IFS_RESP_CACHE_REASON,
     parameterSpecs: [
-      { paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high'] }, // low, medium, high (no minimal)
+      { paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high'] },
       { paramId: 'llmVndOaiWebSearchContext' },
       { paramId: 'llmVndOaiImageGeneration' },
       { paramId: 'llmForceNoStream' },
     ],
     chatPrice: { input: 1.25, cache: { read: 0.125 }, output: 10, tools: OAI_PRICE_TOOLS },
-    // benchmark: TBD
   },
 
 
-  /// GPT-5 series - Released August 7, 2025
+  /// GPT-5 - all but the Search API shut down at OpenAI on 2026-12-11. OpenRouter serves 5, 5 mini and 5 nano through Azure, which
+  /// retires 5 and 5 nano on 2027-02-09, 5 Pro on 2027-04-07 and 5 mini on 2027-07-13
 
-  // GPT-5
   {
-    hidden: true, // deprecated Jun 11, 2026, shutdown 2026-12-11
+    hidden: true, // shut down at OpenAI, served by OpenRouter
     idPrefix: 'gpt-5-2025-08-07',
     label: 'GPT-5 [Deprecated]',
     pubDate: '20250807',
     isLegacy: true,
-    description: '[Use: GPT-6.1 Sol - Shut down: 2026-12-11] The best model for coding and agentic tasks across domains.',
+    description: '[Use: GPT-6.2 Sol - Shut down: 2026-12-11] The best model for coding and agentic tasks across domains.',
     contextWindow: 400000,
     maxCompletionTokens: 128000,
     interfaces: IFS_RESP_CACHE_REASON,
     parameterSpecs: [
-      { paramId: 'llmVndOaiEffort', enumValues: ['minimal', 'low', 'medium', 'high'] }, { paramId: 'llmVndOaiWebSearchContext' },
-      { paramId: 'llmVndOaiVerbosity' }, // gpt-5-class nets have verbosity control
-      { paramId: 'llmVndOaiImageGeneration' }, // image generation capability
-      { paramId: 'llmVndOaiCodeInterpreter' }, // code execution in sandboxed container
-      { paramId: 'llmForceNoStream' }, // non-streaming option for unverified organizations
+      { paramId: 'llmVndOaiEffort', enumValues: ['minimal', 'low', 'medium', 'high'] },
+      ...PS_RESPONSES,
     ],
     chatPrice: { input: 1.25, cache: { read: 0.125 }, output: 10, tools: OAI_PRICE_TOOLS },
     benchmark: { cbaElo: 1434 }, // gpt-5-high
   },
   {
-    hidden: true, // superseded by GPT-5.4/5.5
     idPrefix: 'gpt-5',
     label: 'GPT-5',
     symLink: 'gpt-5-2025-08-07',
   },
 
-  // GPT-5 Pro
   {
-    hidden: true, // deprecated Jun 11, 2026, shutdown 2026-12-11
+    hidden: true, // shut down at OpenAI, served by Azure only
     idPrefix: 'gpt-5-pro-2025-10-06',
     label: 'GPT-5 Pro [Deprecated]',
     pubDate: '20251006',
     isLegacy: true,
-    description: '[Use: GPT-6.1 Sol with Pro reasoning - Shut down: 2026-12-11] Version of GPT-5 that uses more compute to produce smarter and more precise responses. Designed for tough problems.',
+    description: '[Use: GPT-6.2 Sol with Pro reasoning - Shut down: 2026-12-11] Version of GPT-5 that uses more compute to produce smarter and more precise responses. Designed for tough problems.',
     contextWindow: 400000,
-    maxCompletionTokens: 128000, // official docs: 128K max output (272K is input limit within 400K context)
+    maxCompletionTokens: 128000,
     interfaces: IFS_RESP_REASON,
     parameterSpecs: [{ paramId: 'llmVndOaiVerbosity' }, { paramId: 'llmVndOaiWebSearchContext' }, { paramId: 'llmVndOaiImageGeneration' }, { paramId: 'llmForceNoStream' }], // reasoning effort is fixed at 'high'
     chatPrice: { input: 15, output: 120, tools: OAI_PRICE_TOOLS },
-    // benchmark: has not been measured yet
   },
   {
-    hidden: true, // superseded by GPT-5.4/5.5 Pro
     idPrefix: 'gpt-5-pro',
     label: 'GPT-5 Pro',
     symLink: 'gpt-5-pro-2025-10-06',
   },
 
-  // GPT-5 Chat Latest: removed, shut down July 23, 2026
-  // GPT-5 Codex: removed, shut down July 23, 2026
-
-  // GPT-5 Search API
   {
-    hidden: true, // poor quality - use llmVndOaiWebSearchContext on regular models instead
+    hidden: true, // web search on a regular model does better
     idPrefix: 'gpt-5-search-api-2025-10-14',
     label: 'GPT-5 Search API',
     pubDate: '20251014',
@@ -1247,18 +1037,16 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     interfaces: [LLM_IF_OAI_Chat, LLM_IF_OAI_Vision], // no function calling
     parameterSpecs: [{ paramId: 'llmVndOaiWebSearchContext', initialValue: 'medium' }], // Search enabled by default
     chatPrice: { input: 1.25, cache: { read: 0.125 }, output: 10, tools: OAI_PRICE_TOOLS },
-    // benchmark: TBD
   },
   {
-    hidden: true, // poor quality - use llmVndOaiWebSearchContext on regular models instead
+    hidden: true, // web search on a regular model does better
     idPrefix: 'gpt-5-search-api',
     label: 'GPT-5 Search API',
     symLink: 'gpt-5-search-api-2025-10-14',
   },
 
-  // GPT-5 mini
   {
-    hidden: true, // deprecated Jun 11, 2026, shutdown 2026-12-11
+    hidden: true, // shut down at OpenAI, served by OpenRouter
     idPrefix: 'gpt-5-mini-2025-08-07',
     label: 'GPT-5 Mini [Deprecated]',
     pubDate: '20250807',
@@ -1272,15 +1060,13 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     benchmark: { cbaElo: 1390 }, // gpt-5-mini-high
   },
   {
-    hidden: true, // superseded by GPT-5.4 Mini
     idPrefix: 'gpt-5-mini',
     label: 'GPT-5 Mini',
     symLink: 'gpt-5-mini-2025-08-07',
   },
 
-  // GPT-5 nano
   {
-    hidden: true, // deprecated Jun 11, 2026, shutdown 2026-12-11
+    hidden: true, // shut down at OpenAI, served by OpenRouter
     idPrefix: 'gpt-5-nano-2025-08-07',
     label: 'GPT-5 Nano [Deprecated]',
     pubDate: '20250807',
@@ -1294,78 +1080,16 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     benchmark: { cbaElo: 1337 }, // gpt-5-nano-high
   },
   {
-    hidden: true, // superseded by GPT-5.4 Nano
     idPrefix: 'gpt-5-nano',
     label: 'GPT-5 Nano',
     symLink: 'gpt-5-nano-2025-08-07',
   },
 
 
-  // osb-120b: removed, no longer returned by API (was speculative)
+  /// GPT-4.1
 
-
-  // computer-use-preview: removed, no longer returned by API (shut down 2026-07-23)
-  // codex-mini-latest: removed, shut down February 12, 2026
-
-
-  /// Reasoning models - o-series
-
-  // o4-mini-deep-research: removed, shut down July 23, 2026
-
-  // o4-mini: removed, shut down October 23, 2026 (dead on OpenRouter too)
-
-  // o3-deep-research: removed, shut down July 23, 2026
-
-  // o3-pro - (v1/responses API)
   {
-    hidden: true, // deprecated Jun 11, 2026, shutdown 2026-12-11
-    idPrefix: 'o3-pro-2025-06-10',
-    label: 'o3 Pro [Deprecated]',
-    pubDate: '20250610',
-    isLegacy: true,
-    description: '[Use: GPT-6.1 Sol with Pro reasoning - Shut down: 2026-12-11] Version of o3 with more compute for better responses. Provides consistently better answers for complex tasks.',
-    contextWindow: 200000,
-    maxCompletionTokens: 100000,
-    interfaces: IFS_RESP_REASON,
-    parameterSpecs: [{ paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high'] }, { paramId: 'llmVndOaiWebSearchContext' }, { paramId: 'llmVndOaiImageGeneration' }, { paramId: 'llmForceNoStream' }],
-    chatPrice: { input: 20, output: 80, tools: OAI_PRICE_TOOLS },
-    // benchmark: has not been measured yet
-  },
-  {
-    idPrefix: 'o3-pro',
-    label: 'o3 Pro',
-    symLink: 'o3-pro-2025-06-10',
-  },
-
-  /// o3
-  {
-    hidden: true, // deprecated Jun 11, 2026, shutdown 2026-12-11
-    idPrefix: 'o3-2025-04-16',
-    label: 'o3 [Deprecated]',
-    pubDate: '20250416',
-    isLegacy: true,
-    description: '[Use: GPT-6.1 Sol - Shut down: 2026-12-11] A well-rounded and powerful model across domains. Sets a new standard for math, science, coding, and visual reasoning tasks.',
-    contextWindow: 200000,
-    maxCompletionTokens: 100000,
-    interfaces: IFS_CHAT_CACHE_REASON,
-    parameterSpecs: [{ paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high', 'xhigh'] }, { paramId: 'llmForceNoStream' }],
-    chatPrice: { input: 2, cache: { read: 0.5 }, output: 8 },
-    benchmark: { cbaElo: 1432 }, // o3-2025-04-16
-  },
-  {
-    idPrefix: 'o3',
-    label: 'o3',
-    symLink: 'o3-2025-04-16',
-  },
-
-  // o3-mini, o1-pro, o1: removed, shut down October 23, 2026 (dead on OpenRouter too)
-
-
-  /// GPT-4.1 series
-
-  // GPT-4.1
-  {
-    hidden: true, // deprecated Oct 14, 2026, shutdown 2027-01-14
+    hidden: true, // deprecated
     idPrefix: 'gpt-4.1-2025-04-14',
     label: 'GPT-4.1 [Deprecated]',
     pubDate: '20250414',
@@ -1383,9 +1107,8 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     symLink: 'gpt-4.1-2025-04-14',
   },
 
-  // GPT-4.1 mini
   {
-    hidden: true, // deprecated Oct 14, 2026, shutdown 2027-01-14
+    hidden: true, // deprecated
     idPrefix: 'gpt-4.1-mini-2025-04-14',
     label: 'GPT-4.1 Mini [Deprecated]',
     pubDate: '20250414',
@@ -1403,9 +1126,8 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     symLink: 'gpt-4.1-mini-2025-04-14',
   },
 
-  // GPT-4.1 nano
   {
-    hidden: true, // deprecated Apr 22, 2026, shutdown 2026-10-23
+    hidden: true, // shut down at OpenAI, served by OpenRouter
     idPrefix: 'gpt-4.1-nano-2025-04-14',
     label: 'GPT-4.1 Nano [Deprecated]',
     pubDate: '20250414',
@@ -1424,9 +1146,8 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
   },
 
 
-  /// GPT-Audio series - General availability audio models
+  /// GPT-Audio
 
-  // gpt-audio-1.5
   {
     idPrefix: 'gpt-audio-1.5',
     label: 'GPT Audio 1.5',
@@ -1436,12 +1157,10 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     maxCompletionTokens: 16384,
     interfaces: IFS_GPT_AUDIO,
     chatPrice: { input: 2.5, output: 10 },
-    // benchmark: TBD
   },
 
-  // gpt-audio
   {
-    hidden: true, // deprecated Jul 20, 2026, shutdown 2027-01-20
+    hidden: true, // deprecated
     idPrefix: 'gpt-audio-2025-08-28',
     label: 'GPT Audio [Deprecated]',
     pubDate: '20250828',
@@ -1451,16 +1170,15 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     maxCompletionTokens: 16384,
     interfaces: IFS_GPT_AUDIO,
     chatPrice: { input: 2.5, output: 10 },
-    // benchmark: TBD
   },
   {
-    hidden: true, // superseded by GPT Audio 1.5
+    hidden: true, // superseded
     idPrefix: 'gpt-audio',
     label: 'GPT Audio',
     symLink: 'gpt-audio-2025-08-28',
   },
   {
-    hidden: true, // deprecated Jul 20, 2026, shutdown 2027-01-20
+    hidden: true, // deprecated
     idPrefix: 'gpt-audio-mini-2025-12-15',
     label: 'GPT Audio Mini [Deprecated]',
     pubDate: '20251215',
@@ -1471,7 +1189,6 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     interfaces: IFS_GPT_AUDIO,
     chatPrice: { input: 0.6, output: 2.4 },
   },
-  // gpt-audio-mini-2025-10-06: removed, shut down July 23, 2026
   {
     idPrefix: 'gpt-audio-mini',
     label: 'GPT Audio Mini',
@@ -1479,13 +1196,10 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
   },
 
 
-  /// GPT-Realtime series - REMOVED
+  /// GPT-4o
 
-  /// GPT-4/4o series
-
-  // GPT-4o
   {
-    hidden: true, // deprecated Oct 14, 2026, shutdown 2027-01-14
+    hidden: true, // deprecated
     idPrefix: 'gpt-4o-2024-11-20',
     label: 'GPT-4o [Deprecated]',
     pubDate: '20241120',
@@ -1501,7 +1215,7 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     idPrefix: 'gpt-4o-2024-08-06',
     label: 'GPT-4o [Deprecated]',
     pubDate: '20240806',
-    hidden: true, // deprecated Oct 14, 2026, shutdown 2027-01-14
+    hidden: true, // deprecated
     isLegacy: true,
     description: '[Use: GPT-6 Luna - Shut down: 2027-01-14] Snapshot that supports Structured Outputs. gpt-4o currently points to this version.',
     contextWindow: 128000,
@@ -1514,7 +1228,7 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     idPrefix: 'gpt-4o-2024-05-13',
     label: 'GPT-4o [Deprecated]',
     pubDate: '20240513',
-    hidden: true, // previous version
+    hidden: true, // shut down at OpenAI, served by OpenRouter
     isLegacy: true,
     description: '[Use: GPT-5.6 Sol - Shut down: 2026-10-23] Original gpt-4o snapshot from May 13, 2024.',
     contextWindow: 128000,
@@ -1528,15 +1242,9 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     label: 'GPT-4o',
     symLink: 'gpt-4o-2024-08-06',
   },
-  // chatgpt-4o-latest: removed, shut down February 17, 2026
 
-  // GPT-4o Search Preview: removed, the zombie alias finally died too (404 deprecated on OpenAI, 'No endpoints found' on OpenRouter - probed 2026-08-24)
-
-  // GPT-4o Audio Preview: removed, no longer returned by API (superseded by GPT Audio family)
-
-  // GPT-4o mini
   {
-    hidden: true, // deprecated Oct 14, 2026, shutdown 2027-01-14
+    hidden: true, // deprecated
     idPrefix: 'gpt-4o-mini-2024-07-18',
     label: 'GPT-4o Mini [Deprecated]',
     pubDate: '20240718',
@@ -1553,36 +1261,6 @@ export const _knownOpenAIChatModels = llmsDefineModels<_OpenAIModelDef>()([
     label: 'GPT-4o mini',
     symLink: 'gpt-4o-mini-2024-07-18',
   },
-  // GPT-4o Mini Audio Preview: removed, no longer returned by API (superseded by GPT Audio Mini family)
-
-  // GPT-4o Mini Search Preview: removed, same as gpt-4o-search-preview above (dead on OpenAI and OpenRouter - probed 2026-08-24)
-
-  // GPT-4 Turbo: removed, shut down October 23, 2026 (dead on OpenRouter too)
-  // gpt-4-0125-preview / gpt-4-1106-preview / gpt-4-turbo-preview: removed, no longer returned by API
-
-  // GPT4's
-  {
-    idPrefix: 'gpt-4-0613',
-    label: 'GPT-4 [Deprecated]',
-    pubDate: '20230613',
-    hidden: true, // OLD
-    description: '[Use: GPT-5.6 Sol - Shut down: 2026-10-23] Snapshot of gpt-4 from June 13th 2023 with improved function calling support. Data up to Sep 2021.',
-    contextWindow: 8192,
-    interfaces: [LLM_IF_OAI_Chat, LLM_IF_OAI_Fn],
-    chatPrice: { input: 30, output: 60 },
-    benchmark: { cbaElo: 1276 }, // gpt-4-0613
-    isLegacy: true,
-  },
-  // gpt-4-0314: removed, no longer returned by API
-  {
-    idPrefix: 'gpt-4',
-    label: 'GPT-4',
-    symLink: 'gpt-4-0613',
-    isLegacy: true,
-  },
-
-
-  // GPT-3.5 Turbo: removed, shut down October 23, 2026 (OpenRouter still serves the -0613 and -16k snapshots via Azure; listed hidden, see orOldModelIDs)
 
 ]);
 
@@ -1662,7 +1340,6 @@ const _llmsOpenAIModelFallback: KnownModel = {
   description: 'Unknown OpenAI model, not yet curated - please let us know the ID.',
   contextWindow: null,
   interfaces: IFS_CHAT_MIN,
-  // hidden: true,
 };
 
 const _llmsOpenAIModelResponsesFallback: KnownModel = {
@@ -1690,14 +1367,11 @@ function _isLikelyResponsesAPIModel(modelId: string): boolean {
 
 
 // exact-match deny list (id must equal entry, not just include it) - use for ambiguous aliases
-const openAIModelsDenyExactList: string[] = [
-  // (empty) - 'chat-latest' graduated to a real documented+priced model and is defined above
-];
+const openAIModelsDenyExactList: string[] = [];
 
+// Not chat models, or not open to our key: substrings of the id, on every OpenAI-compatible host
 const openAIModelsDenyList: string[] = [
-  // [OpenAI, 2025-08-28] FIXME: NOT YET SUPPORTED - "REALTIME API"
-  // 'gpt-realtime', // leave this just for kicks, but it's hidden by default and won't work if unhidden
-  // '-realtime-',
+  // Realtime API: not supported
   '4o-realtime',
   '4o-mini-realtime',
   'gpt-realtime',
@@ -1707,12 +1381,8 @@ const openAIModelsDenyList: string[] = [
   'gpt-realtime-translate',
   'gpt-realtime-whisper',
 
-  // [OpenAI, 2025-03-11] Computer Use (Responses API) - NOT YET SUPPORTED; still returned by some accounts until shutdown 2026-07-23
-  'computer-use-preview', // single entry catches '-2025-03-11' too via includes()
-
-  // 'gpt-4.5-preview',
-  // 'o1-preview',
-  // 'gpt-4-32k',
+  // Computer use preview (Responses): not supported
+  'computer-use-preview',
 
   // Legacy GPT models
   'gpt-3.5-turbo-0301',
@@ -1726,74 +1396,64 @@ const openAIModelsDenyList: string[] = [
   // Embedding models: /v1/embeddings
   'text-embedding-3-small', 'text-embedding-3-large', 'text-embedding-ada-002',
 
-  // TTS Models: /v1/audio/speech
-  'tts-1-hd', 'tts-1', 'gpt-4o-mini-tts', // FIXME: support these
+  // TTS models: /v1/audio/speech, in src/modules/speex
+  'tts-1-hd', 'tts-1', 'gpt-4o-mini-tts',
 
-  // STT models: /v1/audio/transcriptions, /v1/audio/translations - not chat models (supported by ASRx batch instead)
+  // STT models: /v1/audio/transcriptions, in src/modules/asrx
   'whisper-1', 'gpt-4o-transcribe', 'gpt-4o-mini-transcribe', 'gpt-4o-transcribe-diarize', 'gpt-transcribe',
-  'gpt-live-transcribe', // STT via realtime transcription sessions only - no batch endpoint, not supported yet
-  'gpt-live-1', // full-duplex voice (speech-to-speech), served on /v1/live/sessions only - chat 404, responses 500; catches gpt-live-1.1 too
+  'gpt-live-transcribe', // realtime transcription sessions only, no batch endpoint: not supported
+  'gpt-live-1', // full-duplex voice on /v1/live/sessions only (chat 404, responses 500); also gpt-live-1.1 and 1.2
 
   // Image-focused chat models (non-standard image output pricing)
   'gpt-5-image', 'gpt-5-image-mini',
 
-  // Image models: /v1/images/generations (matched as substrings: 'gpt-image-2' also covers the 2.6 ids)
-  'gpt-image-2.5-flare', 'gpt-image-2.5-sunburst', 'gpt-image-2', 'gpt-image-1.5', 'chatgpt-image-latest' /* shutdown 2026-12-01 */, 'gpt-image-1', 'gpt-image-1-mini',
+  // Image models: /v1/images/generations, in src/modules/t2i ('gpt-image-2' also covers the 2.6 ids)
+  'gpt-image-2.5-flare', 'gpt-image-2.5-sunburst', 'gpt-image-2', 'gpt-image-1.5', 'chatgpt-image-latest', 'gpt-image-1', 'gpt-image-1-mini',
 
   // Video models: /v1/videos
   'sora-2-pro', 'sora-2',
 
-  // Specialized domain models - cybersecurity, gated behind the Daybreak program ('does not exist or you do not have access', probed 2026-08-17)
-  'gpt-5.4-cyber' /* shut down 2026-10-01 */, 'gpt-5.5-cyber', 'gpt-5.6-cyber', 'gpt-6-cyber',
-  'daybreak-blue-latest', 'daybreak-red-latest', // deprecated 'gpt-daybreak-*' program aliases -> gpt-5.6-sol / gpt-5.6-cyber
-  // Specialized domain models - life sciences, gated behind the GPT-Rosalind trusted-access program (probed 2026-10-21)
+  // Gated programs, 'does not exist or you do not have access': Daybreak (cybersecurity), GPT-Rosalind (life sciences), and the
+  // legal configurations of Astra
+  'gpt-5.4-cyber', 'gpt-5.5-cyber', 'gpt-5.6-cyber', 'gpt-6-cyber', 'gpt-6.2-cyber',
+  'daybreak-blue-latest', 'daybreak-red-latest', // deprecated program aliases of gpt-5.6-sol and gpt-5.6-cyber
   'gpt-rosalind-research', 'gpt-rosalind-discovery', 'gpt-6-rosalind',
-  // Specialized domain models - legal configurations of Astra, gated ('does not exist or you do not have access')
-  'gpt-6-astra-law', 'gpt-6.2-astra-law',
+  'gpt-6-astra-law', 'gpt-6.2-astra-law', 'gpt-6.3-astra-law',
 
-  // Safety/moderation models
+  // Safety and moderation models
   'gpt-oss-safeguard',
-
-  // Moderation models
   'omni-moderation-latest', 'omni-moderation-2024-09-26', 'omni-moderation-csam-latest', 'text-moderation-latest',
 ];
 
-// [OpenAI Deprecations] Shut-down ids, filtered ONLY on native api.openai.com listings: other OpenAI-compatible
-// hosts (Azure re-exports, gateways, proxies) may legitimately keep serving these and must not lose them.
-// /v1/models is not a liveness signal - it keeps listing dead models (even GET /v1/models/<id> returns 200);
-// only a generation attempt is: 404 'has been deprecated' = dead.
-// POLICY before adding here: probe generation on OpenAI direct AND on OpenRouter (openai/<id> - Azure kept the
-// 5.1/5.2 codex family alive post-shutdown), and distinguish 404-deprecated from permission errors (an entitled
-// key may retain access - a permission error means alive, do not deny). Keep the def in _knownOpenAIChatModels
-// when OpenRouter still serves the id, so llmOrtOaiLookup keeps its native interfaces/params.
+// Shut down at OpenAI, filtered on native api.openai.com listings only: Azure, gateways and proxies can keep serving these ids.
+// Substrings: an entry also catches its dated snapshots. A guard from when dead ids stayed listed: it matches nothing today, as
+// OpenAI now drops an id from the list at its shutdown, and it has no entries for the ids shut down on 2026-12-11
 const openAIModelsShutdownDenyList: string[] = [
-  'codex-mini-latest', // shut down February 12, 2026
-  'chatgpt-4o-latest', // shut down February 17, 2026
-  // shut down July 23, 2026
-  'gpt-5-chat-latest', // dead on OpenRouter too
-  'gpt-5-codex', // on OpenRouter only as unusable :batch
-  'gpt-5.1-chat-latest', // dead on OpenRouter too
-  'gpt-5.1-codex', // catches -max and -mini too; defs kept above (OpenRouter serves all three via Azure)
-  'gpt-5.2-codex', // def kept above (OpenRouter serves it via Azure)
-  'gpt-4o-search-preview', // catches the -2025-03-11 snapshot too: the bare alias died as well (probed 2026-08-24), defs removed
-  'gpt-4o-mini-search-preview', // same: alias + snapshot
+  // rows removed, unless noted
+  'codex-mini-latest',
+  'chatgpt-4o-latest',
+  'gpt-5-chat-latest',
+  'gpt-5-codex', // no row, though Azure serves it until 2027-03-17
+  'gpt-5.1-chat-latest',
+  'gpt-5.1-codex', // also -max and -mini: rows kept, OpenRouter serves all three through Azure
+  'gpt-5.2-codex', // row kept, OpenRouter serves it through Azure
+  'gpt-4o-search-preview', // alias and snapshot
+  'gpt-4o-mini-search-preview', // alias and snapshot
   'gpt-audio-mini-2025-10-06', // the -2025-12-15 snapshot and the alias stay
-  'o3-deep-research', // dead everywhere (OpenRouter: no endpoints; Bedrock: absent)
-  'o4-mini-deep-research', // dead everywhere
-  // shut down August 10, 2026 - defs removed (OpenRouter delisted both slugs too)
+  'o3-deep-research',
+  'o4-mini-deep-research',
   'gpt-5.2-chat-latest',
   'gpt-5.3-chat-latest',
-  'gpt-3.5-turbo-1106', // shut down September 28, 2026 - not on OpenRouter
-  // shut down October 23, 2026 - defs removed (dead on OpenRouter too, but for two gpt-3.5-turbo snapshots)
-  'o1', // catches o1-2024-12-17 and o1-pro too
-  'o3-mini', // alias + snapshot
-  'o4-mini', // alias + snapshot
-  'gpt-4-turbo', // alias + snapshot
-  'gpt-3.5-turbo', // alias + snapshot
-  // shut down October 23, 2026 - defs kept above (OpenRouter serves them via Azure)
-  'gpt-4.1-nano', // alias + snapshot
+  'gpt-3.5-turbo-1106', // not on OpenRouter
+  'o1', // also o1-pro
+  'o3-mini',
+  'o4-mini',
+  'gpt-4-turbo',
+  'gpt-3.5-turbo',
+  'gpt-4-0613',
+  // rows kept, OpenRouter serves them through Azure
+  'gpt-4.1-nano',
   'gpt-4o-2024-05-13',
-  'gpt-4-0613', // OpenRouter serves it as 'gpt-4'
 ];
 
 export function openAIModelFilter(model: OpenAIWire_API_Models_List.Model, isNativeOpenAI: boolean) {
@@ -1838,18 +1498,18 @@ const _manualOrderingIdPrefixes = [
   'gpt-6.2-',
   'gpt-6.1-',
   'gpt-6-',
-  // GPT-5.6 (Sol/Terra/Luna tiers)
+  // GPT-5.6
   'gpt-5.6-sol',
   'gpt-5.6-terra',
   'gpt-5.6-luna',
   'gpt-5.6-',
-  // ChatGPT Instant (version-less rolling pointer)
+  // ChatGPT Instant
   'chat-latest',
   // GPT-5.5
   'gpt-5.5-20',
   'gpt-5.5-pro-20',
   'gpt-5.5-pro',
-  'gpt-5.5-chat-latest', // GPT-5.5 Instant
+  'gpt-5.5-chat-latest',
   'gpt-5.5',
   // GPT-5.4
   'gpt-5.4-20',
@@ -1920,13 +1580,13 @@ const _manualOrderingIdPrefixes = [
   'gpt-4.1-nano-20',
   'gpt-4.1-nano',
   'gpt-4.1',
-  // 4o-derived?
+  // GPT Audio
   'gpt-audio-1.5',
   'gpt-audio-2',
   'gpt-audio-mini-',
   'gpt-audio-mini',
   'gpt-audio',
-  // Preferred models
+  // GPT-4o
   'gpt-4o-20',
   'gpt-4o-search-20',
   'gpt-4o-search-preview',
@@ -1939,10 +1599,6 @@ const _manualOrderingIdPrefixes = [
   'chatgpt-',
   // Codex
   'codex-',
-  // ...rest
-  // 'gpt-4-turbo-',
-  // 'gpt-4-',
-  // ...
 ];
 
 
@@ -2016,9 +1672,10 @@ export function openaiValidateModelDefs_DEV(apiModels: unknown, parsedModels: ob
       apiFilter: id => openAIModelFilter({ id } as any, isNativeOpenAI),
       ignoreStale: [
         'gpt-5.6', // docs-official alias: generates but never lists (see the symlink def)
-        // shut down and delisted on OpenAI, defs kept for OpenRouter (served via Azure)
+        // shut down and delisted on OpenAI, defs kept for OpenRouter (served via Azure) and Azure
         'gpt-5.2-codex', 'gpt-5.1-codex-max', 'gpt-5.1-codex-mini', 'gpt-5.1-codex',
-        'gpt-4.1-nano-2025-04-14', 'gpt-4.1-nano', 'gpt-4o-2024-05-13', 'gpt-4-0613', 'gpt-4',
+        'gpt-5-2025-08-07', 'gpt-5', 'gpt-5-pro-2025-10-06', 'gpt-5-pro', 'gpt-5-mini-2025-08-07', 'gpt-5-mini', 'gpt-5-nano-2025-08-07', 'gpt-5-nano',
+        'gpt-4.1-nano-2025-04-14', 'gpt-4.1-nano', 'gpt-4o-2024-05-13',
       ],
     });
 
@@ -2044,16 +1701,16 @@ const _ORT_OAI_IF_ALLOWLIST: ReadonlySet<string> = new Set([
   LLM_IF_OAI_Chat, LLM_IF_OAI_Vision, LLM_IF_OAI_Fn, LLM_IF_OAI_Reasoning,
 ] as const);
 const _ORT_OAI_PARAM_ALLOWLIST: ReadonlySet<string> = new Set([
-  'llmVndOaiEffort', // OpenAI reasoning effort
-  'llmVndOaiReasoningMode', // [2026-07-11] GPT-5.6+ reasoning mode - OR-documented `reasoning.mode`: 'pro' on a base id reroutes to the matching '*-pro' model
-  'llmVndOaiServiceTier', // [2026-09-22] `service_tier` routes to the openai/flex|fast|ultrafast endpoints (ultrafast: 6 Astra and 6.1 Sol at 6x, 6.2 Astra/Sol at 3x through 2027-02-28, Pro ids included); OR's reported cost carries the tier
-  'llmVndOaiVerbosity', // verbosity
-  // 'llmVndOaiImageGeneration', // OR does NOT support image gen with OAI yet (2026-02-06)
+  'llmVndOaiEffort',
+  'llmVndOaiReasoningMode', // `reasoning.mode`: 'pro' on a base id reroutes to the matching '-pro' id
+  'llmVndOaiServiceTier', // `service_tier` routes to the openai/flex, fast and ultrafast endpoints; OpenRouter's reported cost carries the tier
+  'llmVndOaiVerbosity',
+  // not 'llmVndOaiImageGeneration': OpenRouter does not generate images with OpenAI chat models
 ] as const satisfies DModelParameterId[]);
 
 /**
  * Lookup for OpenRouter: match an OR OpenAI model ID to a known hardcoded model
- * @param orModelName - The model name after stripping 'openai/' prefix (e.g. 'gpt-5.2', 'o3')
+ * @param orModelName - The model name after stripping 'openai/' prefix (e.g. 'gpt-5.2', 'gpt-6-luna-pro')
  */
 export function llmOrtOaiLookup(orModelName: string): OrtVendorLookupResult | undefined | null {
 
@@ -2075,19 +1732,7 @@ export function llmOrtOaiLookup(orModelName: string): OrtVendorLookupResult | un
     'gpt-5.6-terra-pro': 'gpt-5.6-terra',
     'gpt-5.6-luna-pro': 'gpt-5.6-luna',
     'gpt-chat-latest': 'chat-latest', // OR slug for the version-less ChatGPT Instant pointer
-    'gpt-5.5-chat': 'gpt-5.5-2026-04-23', // gpt-5.5-chat-latest not yet in API, map to snapshot
-    'gpt-5.4-chat': 'gpt-5.4-2026-03-05', // no chat-latest yet, map to snapshot
-    // 'gpt-5.3-chat' / 'gpt-5.1-chat' / 'gpt-5-chat': no longer OR slugs at all
-    // remove openai variants
-    'o4-mini-high': null,
-    'o3-mini-high': null,
-    'gpt-5.4-image-2': null,
-    'gpt-5-image-mini': null,
-    'gpt-5-image': null,
-    'gpt-4o:extended': null,
-    // dead ids OR still lists (probed 2026-08-17): no endpoints, or the upstream 404s
-    'gpt-5.2-chat': null,
-    'gpt-4-turbo-preview': null,
+    'gpt-5.4-image-2': null, // image output, at its own rates
   } as const;
   if (orModelName in ortOaiRefMap) {
     if (ortOaiRefMap[orModelName] === null) return null;

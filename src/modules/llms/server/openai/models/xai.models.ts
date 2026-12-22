@@ -12,6 +12,45 @@ import { OPENAI_API_PATHS, openAIAccess, OpenAIAccessSchema } from '../openai.ac
 import type { KnownLink, KnownModel } from '../../models.mappings';
 import { fromManualMapping, llmsDefineModels, llmDevCheckModels_DEV } from '../../models.mappings';
 
+
+/* <lineup>
+ * Flagship     4.20, 4.20 Reasoning -> 4.3
+ * Premium      4.5 -> 4.6 -> 4.7                    the tier over 4.3
+ * Multi-agent  4.20 Multi-Agent
+ * Gone         Grok 4.1 Fast, 4 Fast, 4 0709, 3, 3 Mini: their ids answer as 4.3, at its price. Grok 2 Vision; Build 0.1, with
+ *              the Code Fast ids it had absorbed: 'does not exist'
+ *
+ * 4.5 and up   always reason: effort 'none' 400s, 'high' is the default
+ * 4.7          a larger base model than 4.6. Grok 4.7 Fast, at 2x the price, is for Grok Build only, not on the API
+ * 4.6          4.5 trained further, on the same base; at high, about 1.5x the reasoning tokens of 4.5
+ * 4.5          xhigh is listed and echoed, and runs as high: not offered
+ * 4.3          effort 'none' turns reasoning off, 'low' is the default
+ * 4.20         no effort control: the id picks reasoning or not, and any effort 400s
+ * </lineup> */
+
+/* <upkeep>
+ * sources    docs.grok.com, where docs.x.ai redirects: /llms.txt indexes every page, and each reads as <path>.md.
+ *            /developers/models and /developers/pricing for rates, tool fees, priority and batch; /developers/models/<dotted-id>
+ *            per served model; /developers/rest-api-reference/inference/responses for request and usage fields; the release
+ *            notes, dated by month. A knowledge cutoff only for 4.7, in /developers/grok-4-7. The listing wins on what is
+ *            served. The docs say SpaceXSI: the ids, owned_by 'xai' and api.x.ai did not change
+ * keys       XAI_API_KEY
+ * list       /v1/language-models, which the app reads, is the only one with modalities and fingerprint; /v1/models is the only
+ *            one with context_length, and adds the imagine models. Both have prices, aliases, long-context tiers, and the
+ *            effort domain and default where a model takes one. Aliases are not shown as models
+ * alive      retired ids keep answering, as grok-4.3 and at its price, so a 1-token call does not show a retirement.
+ *            grok-build-0.1, which is gone, answers 'does not exist'
+ * probe      unknown fields pass, in the body and in a tool, so acceptance means little; a nonsense tools[].type,
+ *            service_tier, include or guidelines entry prints the valid ones. An effort outside the listing: nonsense 400s,
+ *            'minimal' runs as 'low', 'max' is echoed and runs as 'high'. usage.cost_in_usd_ticks, 1e10 to the dollar, is the
+ *            bill: it settles a rate or a fee. input_tokens carry a hidden prompt, about 1250 tokens on 4.5 and up, 190 below
+ * followers  OpenRouter (llmOrtXaiLookup, and its ortXaiRefMap for the dated ids that OR collapses); Auto picks; the effort
+ *            notes per model in xai.responsesCreate.ts; the 4.6 citation-leak filter (xai.transform-citationsLeak.ts); names
+ *            (prettyShortChatModelName)
+ * traps      x.ai/news 403s: the release notes are the changelog
+ * </upkeep> */
+
+
 // --- xAI Model ID inference (auto-derived from _knownXAIChatModels) ---
 export type LlmsXAIModelId = typeof _knownXAIChatModels[number]['idPrefix'];
 
@@ -20,13 +59,13 @@ export type LlmsXAIModelId = typeof _knownXAIChatModels[number]['idPrefix'];
 const DEV_DEBUG_XAI_MODELS = (Release.TenantSlug as any) === 'staging' /* ALSO IN STAGING! */ || Release.IsNodeDevBuild;
 
 
-// Known xAI Models - Manual Mappings
-// List on: https://docs.x.ai/docs/models?cluster=us-east-1
+// Pricing
 
-// Server-side tools (web search, X search): $5 / 1K calls, on top of tokens
+// Server-side tools, on top of tokens: web search and code execution $5 / 1K calls; X search per item fetched, $5 / 1K posts
+// and $10 / 1K profiles. The estimate prices web and X search calls at this rate; the reported cost is the exact one
 const XAI_PRICE_TOOLS: NonNullable<ModelDescriptionSchema['chatPrice']>['tools'] = { webSearch: 5 };
 
-// Pricing for Grok 4.3 / 4.20 flagship family (unified $1.25/$2.50 since May 2026; >200K tier per live API 2026-07-08)
+// 4.3 and 4.20: one rate card
 const PRICE_FLAGSHIP = {
   input: [{ upTo: 200000, price: 1.25 }, { upTo: null, price: 2.50 }],
   output: [{ upTo: 200000, price: 2.50 }, { upTo: null, price: 5.00 }],
@@ -34,9 +73,16 @@ const PRICE_FLAGSHIP = {
   tools: XAI_PRICE_TOOLS,
 };
 
-// Interfaces: ALL XAI MODELS use the OpenAI Responses API (XAI dialect)
-// we don't add LLM_IF_OAI_Responses explicitly here, as the code fully treats XAI/XAI Models with responses
+// 4.6 and 4.7: one rate card, the one of 4.5 with a higher cache read (measured)
+const PRICE_PREMIUM = {
+  input: [{ upTo: 200000, price: 2.00 }, { upTo: null, price: 4.00 }],
+  output: [{ upTo: 200000, price: 6.00 }, { upTo: null, price: 12.00 }],
+  cache: { read: [{ upTo: 200000, price: 0.50 }, { upTo: null, price: 1.00 }] },
+  tools: XAI_PRICE_TOOLS,
+};
 
+
+// Interfaces - no LLM_IF_OAI_Responses: every xAI model goes over the xAI Responses dialect
 const XAI_IF: ModelDescriptionSchema['interfaces'] = [
   LLM_IF_OAI_Chat, LLM_IF_OAI_Fn,
 ] as const;
@@ -46,23 +92,25 @@ const XAI_IF_Vision: ModelDescriptionSchema['interfaces'] = [
 ] as const;
 
 
-// Parameter specs for xAI models
-
+// Parameters - the hosted tools, on every model
 const XAI_PAR: ModelDescriptionSchema['parameterSpecs'] = [
   { paramId: 'llmVndXaiCodeExecution' },
   { paramId: 'llmVndXaiSearchInterval' },
   { paramId: 'llmVndXaiWebSearch' },
   { paramId: 'llmVndXaiXSearch' },
-  // { paramId: 'llmVndXaiXSearchHandles' }, // too early
 ] as const;
 
-// Reasoning variants have no configuration for it - only grok-3-mini had it, as of 2026-01-22:
-// - https://docs.x.ai/docs/guides/reasoning
-// hence it's the same parameters
+// the same tools: the effort control is per model
 const XAI_PAR_Reasoning = XAI_PAR;
 
 // effort values an uncurated model may list with, in display order
 const _xaiFallbackEfforts = ['none', 'low', 'medium', 'high', 'xhigh'] as const;
+
+/** The effort control with the given values, then the hosted tools. */
+const _xaiParams = (...efforts: (typeof _xaiFallbackEfforts)[number][]): ModelDescriptionSchema['parameterSpecs'] => [
+  { paramId: 'llmVndOaiEffort', enumValues: efforts },
+  ...XAI_PAR_Reasoning,
+];
 
 
 // pubDate is REQUIRED on every real model entry; symlinks inherit it.
@@ -70,31 +118,18 @@ type _XaiModelDef = (KnownModel & { pubDate: string }) | KnownLink;
 
 const _knownXAIChatModels = llmsDefineModels<_XaiModelDef>()([
 
-  // Grok 4.7 (flagship, September 2026) - larger base model than 4.6 with extended RL; same context, $2/$6 price and cache read as 4.6; always-on reasoning, effort low/medium/high/xhigh (default high)
-  // grok-latest routes here (the API alias array reports none), grok-4.7-latest 404s; the 2x-priced 'Grok 4.7 Fast' is restricted to Cursor and Grok Build, not on the API
   {
-    idPrefix: 'grok-4.7',
+    idPrefix: 'grok-4.7', // grok-latest answers as it, though no alias array lists it
     label: 'Grok 4.7',
     pubDate: '20260921',
     description: 'xAI\'s frontier model for coding, agentic tasks, and knowledge work: a larger base model than Grok 4.6 with extended reinforcement learning, better at verifying its own work and managing long context. 500K token context window, text and image inputs, always-on reasoning with effort control (low/medium/high/xhigh, default high). Knowledge cutoff: May 2026. Alias: grok-latest.',
     contextWindow: 500000,
     maxCompletionTokens: undefined,
     interfaces: [...XAI_IF_Vision, LLM_IF_OAI_Reasoning],
-    parameterSpecs: [
-      { paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high', 'xhigh'] }, // no 'none': always-on reasoning, API 400s like grok-4.6; 'minimal' silently normalizes to low
-      ...XAI_PAR_Reasoning, // web_search + x_search + code_execution + fn + strict json_schema + image input all live-probed
-    ],
-    chatPrice: {
-      input: [{ upTo: 200000, price: 2.00 }, { upTo: null, price: 4.00 }],
-      output: [{ upTo: 200000, price: 6.00 }, { upTo: null, price: 12.00 }],
-      cache: { read: [{ upTo: 200000, price: 0.50 }, { upTo: null, price: 1.00 }] },
-      tools: XAI_PRICE_TOOLS,
-    },
-    benchmark: { cbaElo: 1442 }, // grok-4.7-xhigh (CBA name)
+    parameterSpecs: _xaiParams('low', 'medium', 'high', 'xhigh'),
+    chatPrice: PRICE_PREMIUM,
+    benchmark: { cbaElo: 1441 }, // the board's grok-4.7-xhigh
   },
-
-  // Grok 4.6 (flagship, August 2026) - post-training refresh extending 4.5 (same base, context, $2/$6 price); always-on reasoning, effort low/medium/high/xhigh (default high)
-  // spends 3-20x the reasoning tokens of 4.5 at matched effort, so real per-turn cost runs higher
   {
     idPrefix: 'grok-4.6',
     label: 'Grok 4.6',
@@ -103,82 +138,62 @@ const _knownXAIChatModels = llmsDefineModels<_XaiModelDef>()([
     contextWindow: 500000,
     maxCompletionTokens: undefined,
     interfaces: [...XAI_IF_Vision, LLM_IF_OAI_Reasoning],
-    parameterSpecs: [
-      { paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high', 'xhigh'] }, // no 'none': always-on reasoning, API 400s like grok-4.5 (2026-08-13 probe)
-      ...XAI_PAR_Reasoning, // web_search + x_search + code_execution + fn + strict json_schema all live-verified 2026-08-13
-    ],
-    chatPrice: {
-      input: [{ upTo: 200000, price: 2.00 }, { upTo: null, price: 4.00 }],
-      output: [{ upTo: 200000, price: 6.00 }, { upTo: null, price: 12.00 }],
-      cache: { read: [{ upTo: 200000, price: 0.50 }, { upTo: null, price: 1.00 }] }, // higher than grok-4.5's 0.30/0.60 - tick-verified 2026-08-13
-      tools: XAI_PRICE_TOOLS,
-    },
-    benchmark: { cbaElo: 1457 }, // grok-4.6-high (CBA name)
+    parameterSpecs: _xaiParams('low', 'medium', 'high', 'xhigh'),
+    chatPrice: PRICE_PREMIUM,
+    benchmark: { cbaElo: 1457 }, // the board's grok-4.6-high
   },
-
-  // Grok 4.5 (flagship, July 2026) - premium tier over 4.3; reasoning always-on: effort low/medium/high/xhigh, 'none' rejected by API (2026-07-08 probe)
   {
     idPrefix: 'grok-4.5',
     label: 'Grok 4.5',
     pubDate: '20260708',
-    description: 'xAI\'s July 2026 flagship with frontier performance on coding, knowledge work, and STEM - superseded by Grok 4.6 as xAI\'s recommended model. 500K token context window, text and image inputs, always-on reasoning with effort control (low/medium/high/xhigh). Knowledge cutoff: February 2026. Aliases: grok-4.5-latest, grok-build-latest.',
+    description: 'xAI\'s July 2026 flagship with frontier performance on coding, knowledge work, and STEM - superseded by Grok 4.6 as xAI\'s recommended model. 500K token context window, text and image inputs, always-on reasoning with effort control (low/medium/high, default high). Knowledge cutoff: February 2026. Aliases: grok-4.5-latest, grok-build-latest.',
     contextWindow: 500000,
     maxCompletionTokens: undefined,
     interfaces: [...XAI_IF_Vision, LLM_IF_OAI_Reasoning],
-    parameterSpecs: [
-      { paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high', 'xhigh'] }, // no 'none': reasoning cannot be disabled (API 400s, unlike grok-4.3)
-      ...XAI_PAR_Reasoning, // web_search + code_execution live-verified 2026-07-08
-    ],
+    parameterSpecs: _xaiParams('low', 'medium', 'high'),
     chatPrice: {
       input: [{ upTo: 200000, price: 2.00 }, { upTo: null, price: 4.00 }],
       output: [{ upTo: 200000, price: 6.00 }, { upTo: null, price: 12.00 }],
       cache: { read: [{ upTo: 200000, price: 0.30 }, { upTo: null, price: 0.60 }] },
       tools: XAI_PRICE_TOOLS,
     },
-    benchmark: { cbaElo: 1465 }, // grok-4.5
+    benchmark: { cbaElo: 1465 },
   },
-
-  // Grok 4.3 (flagship, April 2026) - reasoning_effort: none/low(default)/medium/high/xhigh
   {
     idPrefix: 'grok-4.3',
     label: 'Grok 4.3',
     pubDate: '20260417',
-    description: 'xAI\'s latest flagship model with reasoning and a 1M token context window. Supports text and image inputs, with reasoning_effort control (none/low/medium/high/xhigh). Knowledge cutoff: December 2025.',
+    description: 'xAI\'s fast, lower-priced model, with strong tool calling and a 1M token context window. Text and image inputs, reasoning with effort control (none/low/medium/high/xhigh, default low). Knowledge cutoff: December 2025.',
     contextWindow: 1000000,
     maxCompletionTokens: undefined,
     interfaces: [...XAI_IF_Vision, LLM_IF_OAI_Reasoning],
-    parameterSpecs: [
-      { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh'] }, // vendor default 'low'; 'none' disables reasoning; 'xhigh' per 2026-06 sweep
-      ...XAI_PAR_Reasoning,
-    ],
+    parameterSpecs: _xaiParams('none', 'low', 'medium', 'high', 'xhigh'),
     chatPrice: PRICE_FLAGSHIP,
-    benchmark: { cbaElo: 1442 }, // grok-4.3
+    benchmark: { cbaElo: 1442 },
   },
-
-  // Grok 4.20 (flagship, March 2026) - superseded by 4.3 but still active with unified pricing
   {
     idPrefix: 'grok-4.20-0309-reasoning',
     label: 'Grok 4.20 Reasoning',
     pubDate: '20260309',
-    description: 'xAI flagship reasoning model with a 1M token context window. Deep reasoning and problem-solving with text and image inputs.',
+    description: 'xAI\'s March 2026 flagship, reasoning variant - superseded by Grok 4.3 at the same price. 1M token context window, text and image inputs, always-on reasoning without effort control.',
     contextWindow: 1000000,
     maxCompletionTokens: undefined,
     interfaces: [...XAI_IF_Vision, LLM_IF_OAI_Reasoning],
     parameterSpecs: XAI_PAR_Reasoning,
     chatPrice: PRICE_FLAGSHIP,
-    benchmark: { cbaElo: 1472 }, // grok-4.20-beta-0309-reasoning (CBA name)
+    benchmark: { cbaElo: 1472 }, // the board's grok-4.20-beta-0309-reasoning
   },
   {
     idPrefix: 'grok-4.20-0309-non-reasoning',
     label: 'Grok 4.20',
     pubDate: '20260309',
-    description: 'xAI flagship model with a 1M token context window. Non-reasoning variant for fast, high-quality responses with text and image inputs.',
+    description: 'xAI\'s March 2026 flagship, non-reasoning variant: fast responses with no thinking delay. 1M token context window, text and image inputs.',
     contextWindow: 1000000,
     maxCompletionTokens: undefined,
     interfaces: XAI_IF_Vision,
     parameterSpecs: XAI_PAR,
     chatPrice: PRICE_FLAGSHIP,
-    benchmark: { cbaElo: 1475 }, // grok-4.20-beta1 (CBA name)
+    benchmark: { cbaElo: 1475 }, // the board's grok-4.20-beta1
   },
   {
     idPrefix: 'grok-4.20-multi-agent-0309',
@@ -187,25 +202,12 @@ const _knownXAIChatModels = llmsDefineModels<_XaiModelDef>()([
     description: 'Multi-agent model that runs specialized agents in parallel for collaborative verification with reduced hallucination. Reasoning effort selects 4 vs 16 agents.',
     contextWindow: 1000000,
     maxCompletionTokens: undefined,
-    // no LLM_IF_OAI_Fn: client-side tools on multi-agent are beta-gated (2026-08-06 probe: 400 'require beta access')
-    interfaces: [LLM_IF_OAI_Chat, LLM_IF_OAI_Vision, LLM_IF_OAI_Reasoning],
-    parameterSpecs: [
-      { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high', 'xhigh'] }, // 'none' disables reasoning (per 2026-06 sweep); low/medium = 4 agents, high/xhigh = 16 agents
-      ...XAI_PAR_Reasoning,
-    ],
+    interfaces: [LLM_IF_OAI_Chat, LLM_IF_OAI_Vision, LLM_IF_OAI_Reasoning], // no Fn: client tools 400 'require beta access'
+    // low and medium run 4 agents, high and xhigh 16. The effort is not validated: 'none' passes too, and runs 4 agents
+    parameterSpecs: _xaiParams('low', 'medium', 'high', 'xhigh'),
     chatPrice: PRICE_FLAGSHIP,
-    benchmark: { cbaElo: 1471 }, // grok-4.20-multi-agent-beta-0309
+    benchmark: { cbaElo: 1471 }, // the board's grok-4.20-multi-agent-beta-0309
   },
-
-  // Retired (slugs still resolve, redirect to grok-4.3 at $1.25/$2.50 pricing):
-  // - grok-4-1-fast-reasoning / grok-4-1-fast-non-reasoning
-  // - grok-4-fast-reasoning / grok-4-fast-non-reasoning
-  // - grok-4-0709
-  // - grok-3 / grok-3-mini (all grok-3-* are now aliases of grok-4.3)
-  // - grok-2-vision-1212 (gone from API entirely as of 2026-06-16)
-  // - grok-build-0.1, and the grok-code-fast-1 / grok-code-fast / grok-code-fast-1-0825 slugs it had absorbed (gone from API
-  //   entirely as of 2026-11-19, the API answers 'does not exist'; grok-build-latest is an alias of grok-4.5)
-  // Removed from manual mappings; will fall through to unknownModelFallback if listed by API.
 
 ]);
 
@@ -220,45 +222,38 @@ function xaiValidateModelDefs_DEV(availableModels: z.infer<typeof wireXAIModelsL
 
 export async function xaiFetchModelDescriptions(access: OpenAIAccessSchema): Promise<ModelDescriptionSchema[]> {
 
-  // List models
   const { headers, url } = openAIAccess(access, null, OPENAI_API_PATHS.xaiLanguageModels);
   const modelsResponse = await fetchJsonOrTRPCThrow({ url, headers, name: 'xAI' });
 
   const xaiModels = wireXAIModelsListSchema.parse(modelsResponse);
 
-  // DEV: validate model definitions
   xaiValidateModelDefs_DEV(xaiModels.models);
 
   return xaiModels.models.reduce((acc, xm) => {
 
-    // Fallback for unknown models
-    // the catalog advertises the effort domain, so a 0-day model lists with its reasoning control; the values
+    // an uncurated model: the list gives its effort domain, so a 0-day model lists with its reasoning control; the values
     // are narrowed to what the xAI adapter accepts ('minimal'/'max' throw there)
     const unknownEfforts = _xaiFallbackEfforts.filter(e => xm.capabilities?.reasoning_effort?.includes(e));
     const unknownModelFallback: KnownModel = {
       idPrefix: xm.id,
-      // no '[?]' marker (evaluated 2026-08-14): API-characterized (language-models endpoint + modalities) - see llmsLabelUncurated
+      // no '[?]' marker: the language-models list characterizes it, modalities included - see llmsLabelUncurated
       label: _xaiFormatNewModelLabel(xm.id),
       description: `New xAI arrival '${xm.id}', not yet curated - context window unverified.`,
-      contextWindow: null, // API omits context; null, never a guess
+      contextWindow: null, // not in this list; null, never a guess
       interfaces: [
         ...XAI_IF,
         ...(xm.input_modalities?.includes('image') ? [LLM_IF_OAI_Vision] : []),
         ...(unknownEfforts.length ? [LLM_IF_OAI_Reasoning] : []),
       ],
-      parameterSpecs: unknownEfforts.length < 2 ? XAI_PAR : [
-        { paramId: 'llmVndOaiEffort', enumValues: unknownEfforts },
-        ...XAI_PAR_Reasoning,
-      ],
+      parameterSpecs: unknownEfforts.length < 2 ? XAI_PAR : _xaiParams(...unknownEfforts),
       ...(xm.prompt_text_token_price != null && xm.completion_text_token_price != null && {
         chatPrice: {
-          input: xm.prompt_text_token_price / 10000, // Scaling factor applied as per API data
+          input: xm.prompt_text_token_price / 10000,
           output: xm.completion_text_token_price / 10000,
         },
       }),
     };
 
-    // xAI model description
     const modelDescription = fromManualMapping(_knownXAIChatModels, xm.id, xm.created, undefined, unknownModelFallback);
 
     // quick validation for non-text modalities
@@ -276,28 +271,11 @@ export async function xaiFetchModelDescriptions(access: OpenAIAccessSchema): Pro
     }
 
     acc.push(modelDescription);
-
-    // NOTE: disabled, as this is not useful
-    // if there are aliases, add them as 'symlinked' models
-    // if (xm.aliases?.length) {
-    //   xm.aliases.forEach((alias) => {
-    //     const aliasedModel = fromManualMapping([{
-    //       idPrefix: alias,
-    //       label: alias,
-    //       symLink: xm.id,
-    //       description: `xAI model ${alias}`,
-    //       contextWindow: 16384,
-    //       interfaces: unknownModelFallback.interfaces,
-    //     }], alias, xm.created, xm.updated, unknownModelFallback);
-    //     acc.push(aliasedModel);
-    //   });
-    // }
-
     return acc;
   }, [] as ModelDescriptionSchema[]);
 }
 
-// manual sort order - your desired order
+// sort order, by exact id, then by prefix
 const _xaiIdStartsWithOrder = [
   'grok-4.7',
   'grok-4.6',
@@ -309,19 +287,15 @@ const _xaiIdStartsWithOrder = [
 ];
 
 export function xaiModelSort(a: ModelDescriptionSchema, b: ModelDescriptionSchema): number {
-  // First try exact matches with the order array
   const aExact = _xaiIdStartsWithOrder.indexOf(a.id);
   const bExact = _xaiIdStartsWithOrder.indexOf(b.id);
 
-  // If both have exact matches, use those positions
   if (aExact !== -1 && bExact !== -1)
     return aExact - bExact;
 
-  // If only one has exact match, prioritize it
   if (aExact !== -1) return -1;
   if (bExact !== -1) return 1;
 
-  // Fall back to prefix matching for unknown models
   const aStartsWith = _xaiIdStartsWithOrder.findIndex((prefix) => a.id.startsWith(prefix));
   const bStartsWith = _xaiIdStartsWithOrder.findIndex((prefix) => b.id.startsWith(prefix));
 
@@ -364,7 +338,7 @@ const _ORT_XAI_PARAM_ALLOWLIST: ReadonlySet<string> = new Set([
 
 /**
  * Lookup for OpenRouter: match an OR xAI model ID to a known hardcoded xAI model.
- * OR's `reasoning.supported_efforts` omits 'xhigh' for grok-4.3/4.5, both verified working 2026-07-31 - so our swept
+ * OR's `reasoning.supported_efforts` omits 'xhigh' for grok-4.3, which takes it through OR - so our swept
  * definitions own the effort list, and OR's `reasoning.mandatory` is used only to subtract 'none'.
  * @param orModelName - The model name after stripping 'x-ai/' (e.g. 'grok-4.5')
  */
@@ -416,10 +390,7 @@ export const wireXAIModelSchema = z.object({
   // image generation pricing (non-chat models)
   image_price: z.number().optional(),
 
-  // System information
   fingerprint: z.string().optional(),
-
-  // Aliases for models
   aliases: z.array(z.string()).optional(),
 
   // Reasoning effort domain - present only on effort-configurable models (absent on 4.20)

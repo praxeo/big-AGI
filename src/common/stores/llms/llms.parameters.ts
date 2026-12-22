@@ -187,7 +187,7 @@ export const DModelParameterRegistry = {
     type: 'enum',
     description: 'Enable or disable extended thinking mode.',
     values: ['none', 'low', 'high', 'max'],
-    // 'max' is DeepSeek V4 + Kimi Code k3; 'low' is Kimi Code k3-specific; other vendors restrict via enumValues
+    // 'low' and 'max' exist on some models only (DeepSeek V4, Kimi K3, GLM-5.3, ...): each row restricts the levels via enumValues
     // undefined means vendor default (usually 'high', i.e. thinking enabled)
   }),
 
@@ -237,7 +237,7 @@ export const DModelParameterRegistry = {
    *
    * - `null`: thinking off, sent as `thinking: {type: 'disabled'}`. Legal on 4.x, Sonnet 5, Opus 5 and Haiku 5.5 (the last two at effort <= high, the adapter clamps);
    *           sent as `{type: 'between_tools'}` on Sonnet 5.5 (no up-front thinking, effort <= high, clamped);
-   *           rejected by Fable/Mythos 5 and 5.1 and Opus 5.5, where the adapter coerces it to adaptive.
+   *           rejected by Fable/Mythos 5.x, Opus 5.5 and 5.6 and Sonnet 5.6, where the adapter coerces it to adaptive.
    *
    * - `1024..65536`: a manual budget, sent as `thinking: {type: 'enabled', budget_tokens}` - 4.5 and earlier only.
    *                  4.7+ and every Claude 5 reject budgets, so the adapter coerces a number to adaptive there (a legacy

@@ -21,14 +21,42 @@ import { OPENAI_API_PATHS, openAIAccess, type OpenAIAccessSchema, OPENROUTER_API
 import { wireOpenrouterCreditsOutputSchema, wireOpenrouterKeyOutputSchema, wireOpenrouterModelsListOutputSchema } from '../wiretypes/openrouter.wiretypes';
 
 
+/* <upkeep>
+ * sources    GET openrouter.ai/api/v1/models, public and whole, wins. Docs: openrouter.ai/docs/<page>.md, index docs/llms.txt;
+ *            openrouter.ai/models for the pages. The request side: /aix:sync-openrouter-api
+ * schema     ../wiretypes/openrouter.wiretypes.ts declares what we read: compare its fields with the raw list. The wire, as
+ *            measured: kb/modules/LLM-openrouter-responses.md
+ * keys       OPENROUTER_API_KEY, OPENROUTER_LIMITED_KEY. None that cannot pay: the listing checker fakes /v1/key and /v1/credits
+ * list       every creator's models, described by OpenRouter. We curate no rows: this file decides what shows, the order, the
+ *            price shape and which creator row a model inherits from. Each run: new creators into orModelFamilyOrder, prefixes
+ *            that match nothing out of orOldModelIDs. What the list gets wrong is noted where the parser corrects it. A price is
+ *            the cheapest endpoint's, field for field: routing can bill more (Mistral 5 lists its contributor tier; our key
+ *            is billed the zdr one). /v1/models/<id>/endpoints has them all
+ * lookups    the creator's prefix picks a branch. The id loses that prefix, ':free', ':tee' and ':US' ('~' aliases go by
+ *            alias_target.slug) and goes to llmOrt<Vendor>Lookup in the creator's file, which returns pubDate, interfaces and
+ *            params through that file's _ORT_*_ALLOWLIST sets; _mergeLookup adds what is missing. Anthropic matches by sorted
+ *            tokens, dots as dashes, without the date, and '-fast' (a resold priority tier) as its base; Gemini exact, else
+ *            the first unlinked row with that prefix; OpenAI through ortOaiRefMap (a rename, or null, which drops the model),
+ *            symLink, then the tiered-id inference; xAI and Moonshot through a small ref map; Sakana through the versions its
+ *            unversioned ids are pinned to (_ortSakPinned), else exact, then '.0', then symLink; Meta exact, the open weights, then the oldest
+ *            Standard of a bare line; Z.ai exact. DeepSeek has none, Mistral Large 4 a fixed ladder
+ * breaks     a slug spelled unlike the creator's id (fix it in the creator's ref map); a creator row removed (it stays, hidden
+ *            and deny-listed there, while OpenRouter lists the id); a param missing from the creator's allowlist. A miss is
+ *            silent: OpenRouter's own fields, effort ladder and `created` take over. Dev builds log 'unknown <vendor> model'
+ *            for Anthropic, Gemini and OpenAI
+ * alive      1 token. Listed ids can be dead: 'No endpoints found', or the upstream's 404
+ * probe      requests reach the creator through OpenRouter's translation, which relays the creator's 400. Native rows win over
+ *            OpenRouter's reasoning fields wherever they exist
+ * followers  Nous Research (nousresearch.models.ts reuses the mapper and the sort); Auto picks; the openrouter branches of
+ *            openai.chatCompletions.ts (reasoning, cache_control, web tools); Draw (t2i/vendors/openrouter);
+ *            llms.defs.manifest.ts, which rolls OpenRouter with each creator file above
+ * tools      tools/develop/model-fingerprint: which lab made an unnamed model
+ * </upkeep> */
+
+
 // configuration
 const DEV_DEBUG_OPENROUTER_MODELS = (Release.TenantSlug as any) === 'staging' /* ALSO IN STAGING! */ || Release.IsNodeDevBuild;
 const FIXUP_MAX_OUTPUT = true;
-
-
-// [OpenRouter] - enough API info to auto-detect models, we only decide what to show here
-// - models: https://openrouter.ai/models
-// - models list API: https://openrouter.ai/docs/models
 
 
 // NOTE: this list doubles as the visibility allow-list - any model whose family prefix is NOT here is hidden by default (see `hidden` below).
@@ -44,7 +72,7 @@ const orModelFamilyOrder = [
   // Chinese majors (surfaced on OpenRouter directly)
   'minimax/', 'bytedance/', 'bytedance-seed/', 'tencent/', 'baidu/', 'stepfun/', 'meituan/',
   // Research/open models
-  'nvidia/', 'microsoft/', 'nousresearch/', 'ibm-granite/', 'poolside/', 'xiaomi/', 'reflection/',
+  'nvidia/', 'microsoft/', 'nousresearch/', 'ibm-granite/', 'poolside/', 'xiaomi/', 'reflection/', 'prime-intellect/', 'recursive/', 'subquadratic/',
   // OpenRouter's own: shows 'openrouter/free', the router across the free models - the other routers quote no price and stay hidden
   'openrouter/',
 ] as const;
@@ -58,21 +86,13 @@ const _OAI_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as con
 // llmVndGemEffort levels, canonical ascending order - see llms.parameters.ts
 const _GEM_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh'] as const;
 
-// [2026-08-28] re-checked against the live catalog: 'openai/gpt-3.5-turbo' still hides 4 ids, the Claude 1/2/instant,
-// PaLM 2, Llama 2 and dated gpt-4-0314 prefixes matched zero models and were dropped. 'meta-llama/llama-3-' also
-// matches nothing today but stays: Meta rotates its OR listing, and it must not catch 3.1/3.2/3.3/4 when it returns.
+// hidden by prefix
 const orOldModelIDs = [
-  // Older OpenAI models
-  'openai/gpt-3.5-turbo',
-  // Older Meta models (Llama 3.0 only)
-  'meta-llama/llama-3-',
+  'meta-llama/llama-3-', // Llama 3.0: matches nothing now and stays, as Meta rotates its listing; the dash keeps 3.1+ out
 ] as const;
 
-// exact ids, not prefixes: 'openai/gpt-4' is the 2023 8K model still listed at $30/$60, but as a prefix it
-// would also hide gpt-4o / gpt-4.1 / gpt-4-turbo
-const orOldExactModelIDs = [
-  'openai/gpt-4',
-] as const;
+// hidden: 404 unless the creator approved the user's own key, which OpenRouter then uses
+const orGatedModelRe = /^(openai\/gpt-[\d.]+-cyber|anthropic\/claude-mythos)(?=[-:]|$)/;
 
 
 /** '~vendor/model-latest' are OR router aliases (alias_target) - drop the '~' so they match their own family */
@@ -84,58 +104,43 @@ export function openRouterModelFamilySortFn(a: { id: string, created?: number },
   const aPrefixIndex = orModelFamilyOrder.findIndex(prefix => _orUnalias(a.id).startsWith(prefix));
   const bPrefixIndex = orModelFamilyOrder.findIndex(prefix => _orUnalias(b.id).startsWith(prefix));
 
-  // If both have a prefix, sort by family first
+  // both known: by family, then newest first by `created` (by id, the tier name would rank older tiers above the flagship)
   if (aPrefixIndex !== -1 && bPrefixIndex !== -1) {
     if (aPrefixIndex !== bPrefixIndex)
       return aPrefixIndex - bPrefixIndex;
-    // ...then within the same family, newest-first by OpenRouter 'created' timestamp.
-    // Reverse-alphabetical id sorting got this wrong: the tier name dominated, so 'sonnet'/'opus'
-    // outranked 'fable' and the latest flagship (e.g. claude-fable-5) sank below older tiers.
-    // By release date this yields fable-5, then opus 4.8 > 4.7 > 4.6 > 4.5, etc.
     if ((a.created ?? 0) !== (b.created ?? 0))
       return (b.created ?? 0) - (a.created ?? 0);
     // stable final tiebreaker for same-day releases (e.g. base vs '-fast' variants)
     return b.id.localeCompare(a.id);
   }
 
-  // If neither has a prefix, keep the upstream order (returning 1 both ways made the order engine-defined)
+  // neither known: the upstream order (1 both ways would leave the order to the engine)
   if (aPrefixIndex === -1 && bPrefixIndex === -1)
     return 0;
 
-  // If one has a prefix and the other doesn't, prioritize the one with prefix
   return aPrefixIndex !== -1 ? -1 : 1;
 }
 
 export function openRouterModelToModelDescription(wireModel: object): ModelDescriptionSchema | null {
 
-  // parse the model
   const { data: model, error } = wireOpenrouterModelsListOutputSchema.safeParse(wireModel);
   if (error) {
     console.warn('[DEV] openRouterModelToModelDescription: parser fail', z.prettifyError(error), wireModel);
     return null;
   }
 
-  // drop ':batch' variants: async batch tiers (50%-off resold vendor batch APIs) can't serve
-  // synchronous chat; they'd list as half-price chat models and fail or queue on send.
-  // They came back and stayed: 76 across 9 vendors as of 2026-10-21 (17 openai/* at the 2026-07-22 debut).
-  // Before ever removing this gate, re-verify the semantics:
-  // - if batch stays async (jobs API / delayed delivery), keep the gate; proper support means a batch
-  //   job surface (submit/poll/retrieve) outside the chat list, a product feature not a parser change
-  // - if OR ships them as sync-callable discounted endpoints, replace the gate with a visible variant:
-  //   '(batch)' label suffix + hidden-by-default + latency note, so users opt in knowingly
+  // ':batch' ids are async batch tiers at half price: they cannot serve chat, and would list as cheap chat models.
+  // While batch stays async, keep this gate (support would be a batch job surface outside the chat list); if OpenRouter
+  // makes them callable in sync, list them hidden with a '(batch)' label instead
   if (model.id.endsWith(':batch'))
     return null;
 
-  // [OpenRouter, 2026-08-17] listed but unusable - same rationale as ':batch': they'd list as chat models and fail on send
-  // - google/lyria-3-*: music generation billed per song ($0.08) / clip ($0.04), with pricing.prompt '0' so they'd
-  //   also carry the free tag; a chat completion returns 500 'Internal error encountered' (probed)
+  // google/lyria-*: music, billed per song or clip with a '0' prompt price (so it would show as free); chat answers 500
   if (model.id.startsWith('google/lyria-'))
     return null;
 
-  // the '~vendor/model-latest' aliases are full members of their vendor family: resolve them to the
-  // model they point at (`alias_target`) everywhere (vendor inheritance, visibility), or they'd fall
-  // through to the generic branch - dropping the '~' alone leaves refs like 'claude-opus-latest', which
-  // no vendor index can look up (verified: all missed their native interfaces/params before this)
+  // '~vendor/model-latest' aliases resolve to `alias_target` for the lookups and visibility: without the '~' alone,
+  // 'claude-opus-latest' matches no creator row
   const modelIdUnaliased = model.alias_target?.slug || _orUnalias(model.id);
 
 
@@ -148,13 +153,8 @@ export function openRouterModelToModelDescription(wireModel: object): ModelDescr
 
   const pricing = model.pricing;
 
-  // [OpenRouter, 2026-08-06] `pricing.overrides` are long-context surcharge tiers, ascending by
-  // `min_prompt_tokens` (e.g. google/gemini-2.5-pro: 1.25/10 up to 200K, then 2.50/15 above it). Roughly
-  // one in seven listed models is tiered (Qwen, GPT-5.x, Gemini Pro, Grok 4.x, ByteDance Seed, Claude Sonnet 4.x,
-  // Sakana Fugu): without folding them in, long prompts would be costed at the cheapest tier.
-  // [OpenRouter, 2026-08-16] time-of-day overrides (utc_start/utc_end and, since 2026-08-27, day-of-week utc_days,
-  // no min_prompt_tokens) are a peak/off-peak schedule, not context tiers - separated here and folded as the peak
-  // below; a handful of models, DeepSeek and tencent/hy3 so far.
+  // `pricing.overrides` with `min_prompt_tokens` are long-context surcharge tiers, ascending: unfolded, long prompts would
+  // cost the cheapest tier. Those with utc_start/utc_end/utc_days instead are a peak/off-peak schedule, folded as the peak
   const contextTiers = pricing.overrides?.filter((tier): tier is typeof tier & { min_prompt_tokens: number } => typeof tier.min_prompt_tokens === 'number');
   const priceTiers = contextTiers?.length ? contextTiers : undefined;
   const clockTiers = pricing.overrides?.filter(tier => tier.min_prompt_tokens === undefined && (tier.utc_start !== undefined || tier.utc_end !== undefined || tier.utc_days !== undefined));
@@ -165,9 +165,8 @@ export function openRouterModelToModelDescription(wireModel: object): ModelDescr
     if (basePrice === undefined) return undefined;
     let baseValue = parseFloat(basePrice) * 1000 * 1000;
     if (isNaN(baseValue)) return undefined;
-    // [OpenRouter, 2026-08-17] `pricing.*` tracks the CURRENT clock window, so an unfolded quote flips through the
-    // day (verified on deepseek/deepseek-v4-pro-0813: base == the off-peak half at fetch time). Take the peak, so
-    // the listed price is stable and never understates - same upper-bound convention as the native DeepSeek defs.
+    // `pricing.*` is the price of the current clock window (deepseek-v4-pro-0813 listed its off-peak half): take the peak,
+    // so the price is stable and never understates, as on the native DeepSeek rows
     if (clockTiers?.length)
       for (const tier of clockTiers) {
         const tierPrice = tier[field];
@@ -191,8 +190,8 @@ export function openRouterModelToModelDescription(wireModel: object): ModelDescr
   const cacheWritePrice = _orPricePerM('input_cache_write');
   const cacheReadPrice = _orPricePerM('input_cache_read');
 
-  // [OpenRouter] router ids (openrouter/auto, fusion, ..., nvidia/switchyard, typesafe/jev-router) quote '-1': the price
-  // is only known after routing. Emit no price at all - a raw -1 becomes -$1,000,000/M, and 'free' would be a lie.
+  // router ids (openrouter/auto, fusion, ..., nvidia/switchyard, typesafe/jev-router) quote '-1': the price is known only
+  // after routing. No price: -1 would read as -$1,000,000/M, and 'free' would be wrong
   const isPostRoutingPrice = typeof inputPrice === 'number' && inputPrice < 0;
 
   const chatPrice: ModelDescriptionSchema['chatPrice'] | undefined = isPostRoutingPrice ? undefined : {
@@ -202,7 +201,7 @@ export function openRouterModelToModelDescription(wireModel: object): ModelDescr
 
   if (chatPrice) {
     // one cache shape: write only when quoted (OpenAI 5.6+, Anthropic). A quoted 1h write marks the base write as the
-    // 5-minute TTL our ephemeral breakpoints buy (Anthropic, billed at that rate, probed 2026-10-21)
+    // 5-minute TTL our ephemeral breakpoints buy (Anthropic, billed at that rate, probed)
     if (cacheReadPrice)
       chatPrice.cache = { read: cacheReadPrice, ...(cacheWritePrice && { write: cacheWritePrice, ...(pricing.input_cache_write_1h && { duration: 300 }) }) };
     // OR quotes web search $ per call; we keep $ per 1K
@@ -214,37 +213,34 @@ export function openRouterModelToModelDescription(wireModel: object): ModelDescr
   // -- Pricing: free --
   const seemsFree = chatPrice?.input === 'free' && chatPrice.output === 'free';
   if (seemsFree)
-    label += ' · 🎁'; // Free? Discounted?
+    label += ' · 🎁';
 
 
   // -- Context windows --
   const contextWindow = model.context_length || null; // API value; null (not a guess) when absent
   let maxCompletionTokens = model.top_provider.max_completion_tokens || undefined;
 
-  // sometimes maxCompletionTokens is equal to the context window somehow - if we detect it's > 50%, we set it to undefined
+  // the listed max output can equal the context window: above half of it, it is not believed
   if (FIXUP_MAX_OUTPUT && maxCompletionTokens && contextWindow !== null && (maxCompletionTokens > contextWindow * 0.5)) {
-    // console.log(`[FIXUP] openRouterModelToModelDescription: ignoring maxCompletionTokens=${maxCompletionTokens} for model ${model.id} with contextWindow=${contextWindow}`);
     maxCompletionTokens = undefined;
   }
 
   // -- Interfaces --
   const interfaces: ModelDescriptionSchema['interfaces'] = [
-    LLM_IF_OAI_Chat, // very basic, everyone gets this
+    LLM_IF_OAI_Chat,
   ];
 
   // input: vision
   if (model.architecture?.input_modalities?.includes('image'))
     interfaces.push(LLM_IF_OAI_Vision);
-  // input: video - the chatCompletions adapter lowers media_url parts to OR's 'video_url' extension
-  // Gemini-only: the catalog flags ~70 models with `video`, but a live probe (2026-08-27, YouTube
-  // watch URL, one latest model per family) showed only Gemini ingests it - the others error
-  // upstream (direct-file-only decoders, 'not supported', no endpoints) or silently drop the video
-  // (MiniMax: empty answer, 26 prompt tokens). Re-probe before widening.
+  // input: video, which the chatCompletions adapter sends as OpenRouter's 'video_url'. Gemini only: many models list
+  // `video`, but with a YouTube URL (one model per family) only Gemini read it; the others errored upstream or dropped
+  // it silently (MiniMax: empty answer, 26 prompt tokens). Re-probe before widening
   if (model.architecture?.input_modalities?.includes('video') && model.id.includes('gemini'))
     interfaces.push(LLM_IF_Inputs_Video);
 
   // output: image - not for the `openrouter/*` routers: the catalog lists `["text","image"]` for Auto, but asking
-  // for `modalities: [..., "image"]` is a 404 "No endpoints found" (measured 2026-12-09); without it they route freely
+  // for `modalities: [..., "image"]` is a 404 "No endpoints found"; without it they route freely
   if (model.architecture?.output_modalities?.includes('image') && !model.id.startsWith('openrouter/'))
     interfaces.push(LLM_IF_Outputs_Image);
   // output: audio
@@ -261,19 +257,16 @@ export function openRouterModelToModelDescription(wireModel: object): ModelDescr
   if (model.supported_parameters?.includes('reasoning'))
     interfaces.push(LLM_IF_OAI_Reasoning);
 
-  // Prompt caching support, data-driven from pricing signals (probe-verified 2026-07-10):
-  // - paid cache writes where breakpoints CONTROL caching (Anthropic, Qwen: no breakpoints = no caching)
-  //   = explicit Anthropic-style breakpoints: the client emits meta_cache_control hints and the
-  //   oai-completions adapter stamps cache_control (OR dialect)
-  // - read-only pricing (Grok, DeepSeek, Moonshot, older OpenAI, ...) = automatic upstream caching,
-  //   informational tag only
-  // - google/ excluded from breakpoints: explicit Gemini caching via OR double-counts prompt tokens
-  //   (net cost INCREASE vs uncached), and implicit caching was not observed through OR at all
-  // - openai/ excluded from breakpoints: GPT-5.6+ writes to the paid cache automatically even without
-  //   cache_control (stamps are a no-op), so a breakpoint toggle would be fake - informational tag +
-  //   cache_write_tokens usage read-back give correct cost accounting anyway
-  // - meta/ excluded from breakpoints: Muse caches automatically, and the write OR quotes on the Meta endpoint is not
-  //   billed (muse-ember, probed 2026-11-20: cache hits without cache_control, cache_write_tokens 0)
+  // Prompt caching, by the prices quoted (probed):
+  // - a quoted cache write, where breakpoints control caching (Anthropic, Qwen: no breakpoints, no caching): explicit
+  //   breakpoints - the client emits meta_cache_control hints and the chatCompletions adapter stamps cache_control
+  // - a read price only (Grok, DeepSeek, Moonshot, older OpenAI, ...): automatic upstream caching, informational tag only
+  // - google/ gets no breakpoints: explicit Gemini caching through OpenRouter double-counts prompt tokens (it costs more
+  //   than no cache), and implicit caching was not seen through OpenRouter
+  // - openai/ gets none: GPT-5.6+ writes to the paid cache without cache_control, so a toggle would be fake; the
+  //   cache_write_tokens usage gives the right cost anyway
+  // - meta/ gets none: Muse caches automatically, and the quoted write is not billed (muse-ember: cache hits without
+  //   cache_control, cache_write_tokens 0)
   if (cacheWritePrice && !modelIdUnaliased.startsWith('google/') && !modelIdUnaliased.startsWith('openai/') && !modelIdUnaliased.startsWith('meta/'))
     interfaces.push(LLM_IF_ANT_PromptCaching);
   else if (cacheReadPrice || model.pricing?.input_cache_read !== undefined)
@@ -287,12 +280,10 @@ export function openRouterModelToModelDescription(wireModel: object): ModelDescr
   ] as const;
 
   // -- Vendor parameter & interface inheritance --
-  // strip the vendor prefix, then the ':free' variant suffix (the Anthropic lookup already strips it internally,
-  // the others did not - so 'gemma-4-31b-it:free' missed its def). ':free' only, NOT a blanket /:.*$/: vendor ref
-  // maps key their deny entries by the full suffixed id (openai.models.ts: 'gpt-4o:extended': null), and stripping
-  // every suffix would hand the lookup the base id and silently un-deny the variant.
-  // OR lists 18 non-':batch' colon ids today, all ':free' (2026-08-27; the one ':thinking' id is gone).
-  const llmRef = modelIdUnaliased.replace(/^[^/]+\//, '').replace(/:free$/, '');
+  // the creator's id: without the prefix, ':free', ':tee' (the same weights on confidential-computing hosts: Kimi K3 and
+  // K3.1 Pro honor the creator's levels there) and ':US' (listed by Nous). Not every suffix: a ref map can deny a variant
+  // by its full id
+  const llmRef = modelIdUnaliased.replace(/^[^/]+\//, '').replace(/:(free|tee|US)$/, '');
   let pubDate: string | undefined;
 
   const _mergeLookup = (lookup: OrtVendorLookupResult | undefined) => {
@@ -311,8 +302,8 @@ export function openRouterModelToModelDescription(wireModel: object): ModelDescr
   switch (true) {
 
     /**
-     * Anthropic: all models come in thinking flavor, which is then labeled as variant, or stripped for the base.
-     * The 0-day adds the thiking budget
+     * Anthropic: the lookup returns the thinking flavor, which openRouterInjectVariants splits into a thinking variant and
+     * a base. A 0-day model gets the thinking budget
      */
     case modelIdUnaliased.startsWith('anthropic/'):
       // '-fast' is Anthropic's priority service tier resold as a twin id (2x price, same model): look up the base
@@ -322,13 +313,8 @@ export function openRouterModelToModelDescription(wireModel: object): ModelDescr
       if (DEV_DEBUG_OPENROUTER_MODELS && !antLookup)
         console.log('[DEV] openRouterModelToModelDescription: unknown Anthropic model:', model.id);
 
-      // 0-day: unknown models only - indexed ones use native definitions via llmOrtAntLookup.
-      // OR sweep shows effort on all Anthropic models because OR translates reasoning_effort internally;
-      // the native API only supports effort on select models - trust the manual definitions for those.
-
-      // NOTE: Fable/Mythos 5+ use always-on adaptive thinking (no budget param). The guard `!antLookup`
-      // ensures we only inject the thinking budget for genuinely unknown models, not indexed ones that
-      // intentionally omit it.
+      // 0-day, unknown models only. OpenRouter accepts effort on every Claude, as it translates it; the native rows say
+      // which take it, and Fable/Mythos 5+ think adaptively, without a budget param: known rows are not given one
       const isAntUnknown = !antLookup;
       if (isAntUnknown && interfaces.includes(LLM_IF_OAI_Reasoning) && !parameterSpecs.some(p => p.paramId === 'llmVndAntThinkingBudget')) {
         DEV_DEBUG_OPENROUTER_MODELS && console.log('[DEV] openRouterModelToModelDescription: unknown Anthropic reasoning model:', model.id);
@@ -337,15 +323,12 @@ export function openRouterModelToModelDescription(wireModel: object): ModelDescr
           parameterSpecs.push({ paramId: 'llmVndAntEffort', enumValues: ['low', 'medium', 'high', 'xhigh', 'max'] }); // tunneled via OpenRouter's `verbosity` field
       }
 
-      // [Anthropic, 2026-08-17] The Claude 5 generation thinks by default THROUGH OpenRouter (probed: sonnet-5
-      // with no `reasoning` field spends reasoning tokens, 4.8 and older spend none), and Fable 5.x reject
-      // reasoning.enabled=false outright ('Reasoning is mandatory for this endpoint'). Since sending no field no
-      // longer means "off", the non-thinking twin openRouterInjectVariants derives from the thinking-budget spec
-      // would be a mislabel (no brain icon, but it reasons and bills for it): drop the spec so those models ship
-      // as ONE always-thinking entry, matching their native defs. Revisit if the adapter learns to send an
-      // explicit reasoning.enabled=false for the base variant - that would give Sonnet 5 a real non-thinking twin.
-      // [2026-10-07] Haiku 5.5 also thinks by default through OR (probed: 48 reasoning tokens with no field), but OR lists it
-      // without `default_enabled`: a native visible Thinking switch (initialValue -1) carries the same fact, so trust it too.
+      // Claude 5 thinks by default through OpenRouter (probed: sonnet-5 spends reasoning tokens with no `reasoning` field,
+      // 4.8 and older none), and Fable 5.x refuses reasoning.enabled=false ('Reasoning is mandatory for this endpoint').
+      // A non-thinking twin would reason and bill without the brain icon: drop the budget spec, so these ship as one
+      // always-thinking entry, as their native rows. Haiku 5.5 thinks by default too (48 reasoning tokens with no field),
+      // and OpenRouter does not mark it `default_enabled`: a visible native Thinking switch (initialValue -1) says the same.
+      // Revisit if the adapter sends reasoning.enabled=false for the base variant: Sonnet 5 would get a real twin
       const isNativeThinkingOnByDefault = !!antLookup?.parameterSpecs?.some(p => p.paramId === 'llmVndAntThinkingBudget' && p.initialValue === -1 && !p.hidden);
       if (model.reasoning?.mandatory || model.reasoning?.default_enabled || isNativeThinkingOnByDefault) {
         const budgetIndex = parameterSpecs.findIndex(p => p.paramId === 'llmVndAntThinkingBudget');
@@ -361,39 +344,33 @@ export function openRouterModelToModelDescription(wireModel: object): ModelDescr
       if (DEV_DEBUG_OPENROUTER_MODELS && !gemLookup && ['google/gemma-', 'google/gemini-2.5-pro-preview-05-06'].every(silence => !model.id.startsWith(silence)))
         console.log('[DEV] openRouterModelToModelDescription: unknown Gemini model:', model.id);
 
-      // 0-day: non-indexed models only - indexed ones use native definitions via llmOrtGemLookup.
-      // OR sweep shows effort on all Gemini models because OR translates reasoning_effort internally;
-      // the native API uses thinkingLevel (discrete) or thinkingBudget (integer) depending on generation.
+      // 0-day, unknown models only. OpenRouter accepts effort on every Gemini, as it translates it; natively a generation
+      // takes thinkingLevel or thinkingBudget
       if (interfaces.includes(LLM_IF_OAI_Reasoning) && !parameterSpecs.some(p => p.paramId === 'llmVndGeminiThinkingBudget' || p.paramId === 'llmVndGemEffort')) {
-        // DEV_DEBUG_OPENROUTER_MODELS && console.log(`[DEV] openRouterModelToModelDescription: tagging ${gemLookup ? 'KNOWN' : 'unknown'} Gemini reasoning model:`, model.id);
         // OR's `supported_efforts` where it gives a ladder (it equals the native one on the indexed Gemini 3.x/4 text models),
         // e.g. gemini-omni-1.x-flash: low|high; else the latest known Gemini effort (thinking) levels superset
         const orGemLadder = _GEM_EFFORTS.filter(e => model.reasoning?.supported_efforts?.includes(e));
         parameterSpecs.push({ paramId: 'llmVndGemEffort', ...(orGemLadder.length >= 2 && { enumValues: orGemLadder }) });
-        // parameterSpecs.push({ paramId: 'llmVndGeminiThinkingBudget' }); // fallback with default range
       }
 
-      // 0-day: Gemini image generation params
+      // 0-day: Gemini image generation params. No image size, for now: with it, the image returned was over 16MB and
+      // overflowed the Zod parser ('Maximum call stack size exceeded')
       if (interfaces.includes(LLM_IF_Outputs_Image) && !parameterSpecs.some(p => p.paramId === 'llmVndGeminiAspectRatio' || p.paramId === 'llmVndGeminiImageSize')) {
         DEV_DEBUG_OPENROUTER_MODELS && console.log(`[DEV] openRouterModelToModelDescription: tagging ${gemLookup ? 'KNOWN' : 'unknown'} Gemini image output model:`, model.id);
         parameterSpecs.push({ paramId: 'llmVndGeminiAspectRatio', enumValues: GEM_IMAGE_AR_NO_EXTREMES }); // unknown model: only the ratios every Gemini image model takes
-        // NOTE: temporarily disable the size, as the returned data is a > 16MB pic which will cause issues
-        // to the Zod parser, with "Maximum call stack size exceeded"
-        // parameterSpecs.push({ paramId: 'llmVndGeminiImageSize' });
       }
       break;
 
     case modelIdUnaliased.startsWith('openai/'):
       const oaiLookup = llmOrtOaiLookup(llmRef);
-      if (oaiLookup === null) return null; // drop models we really don't care about
+      if (oaiLookup === null) return null; // denied in the OpenAI ref map
       _mergeLookup(oaiLookup);
 
-      if (DEV_DEBUG_OPENROUTER_MODELS && !oaiLookup && ['openai/gpt-oss', 'openai/gpt-3.5'].every(silence => !model.id.startsWith(silence)))
+      if (DEV_DEBUG_OPENROUTER_MODELS && !oaiLookup && !model.id.startsWith('openai/gpt-oss'))
         console.log('[DEV] openRouterModelToModelDescription: unknown OpenAI model:', model.id);
 
-      // 0-day: non-indexed models only - indexed ones use native definitions via llmOrtOaiLookup.
-      // OR's `supported_efforts` ladder, as in the generic branch: mandatory ids 400 on 'none' ("Reasoning is mandatory"),
-      // and fixed-effort ids (gpt-5-pro: ['high']) get no control.
+      // 0-day, unknown models only: OR's `supported_efforts` ladder, as in the generic branch. Mandatory ids 400 on 'none'
+      // ("Reasoning is mandatory"), and fixed-effort ids (gpt-5-pro: ['high']) get no control
       if (interfaces.includes(LLM_IF_OAI_Reasoning) && !parameterSpecs.some(p => p.paramId === 'llmVndOaiEffort')) {
         const orOaiLadder = _OAI_EFFORTS.filter(e => model.reasoning?.supported_efforts?.includes(e));
         if (orOaiLadder.length >= 2)
@@ -414,23 +391,18 @@ export function openRouterModelToModelDescription(wireModel: object): ModelDescr
       else if (modelIdUnaliased.startsWith('sakana/'))
         _mergeLookup(llmOrtSakLookup(llmRef));
       else if (modelIdUnaliased.startsWith('meta/'))
-        _mergeLookup(llmOrtMetaLookup(llmRef)); // Muse Spark, Wonder, Ember, and the open-weight Spark Open and Glimmer
+        _mergeLookup(llmOrtMetaLookup(llmRef));
 
-      // 0-day: xAI/Grok/Moonshot/Z.ai/DeepSeek/Sakana models get default reasoning effort if not inherited.
-      // Checks llmVndOaiEffort too (else an inherited spec gets a 2nd control stacked); skips mandatory models,
-      // where a binary on/off is meaningless.
+      // 0-day: a reasoning model without an inherited effort spec (either kind, or a second control stacks) gets one;
+      // not mandatory models, where on/off means nothing
       if (interfaces.includes(LLM_IF_OAI_Reasoning) && !parameterSpecs.some(p => p.paramId === 'llmVndMiscEffort' || p.paramId === 'llmVndOaiEffort')
         && !model.reasoning?.mandatory) {
-        // console.log('[DEV] openRouterModelToModelDescription: unexpected xAI/Grok/DeepSeek reasoning model:', model.id);
-        // Binary thinking only: we pin enumValues so the shared llmVndMiscEffort registry (which also includes 'max'
-        // for native DeepSeek V4) does not surface 'max' in the UI for OR-routed third-party models - unverified they
-        // honor it (OR itself accepts reasoning.effort='max' since GPT-5.6, see openai.chatCompletions.ts).
-        // [DeepSeek, 2026-08-14] Exception: OR's supported_efforts is right here, separating the dated flash 0731
-        // and pro 0813 (max/high/low) from the April ids (xhigh/high -> binary). deepseek/ only - for xAI it is wrong.
-        // [2026-08-17] Re-evaluated widening it to every family, and rejected: OR omits xhigh for grok-4.5 (native
-        // has it), Z.ai reports [xhigh,high] where the real ladder is none/high/max (folding LOSES 'max'), and
-        // Qwen/Meta/ByteDance report xhigh+medium, which llmVndMiscEffort cannot express - they'd collapse to a
-        // single degenerate tier. Native truth keeps arriving via llmOrt*Lookup, not via raw OR values.
+        // On/off, pinned: the shared llmVndMiscEffort registry has 'max' (native DeepSeek V4), unverified on these models
+        // (OpenRouter takes reasoning.effort='max', see openai.chatCompletions.ts).
+        // DeepSeek is the exception: OR's supported_efforts is right there, and tells the dated flash 0731 and pro 0813
+        // (max/high/low) from the April ids (xhigh/high: on/off). For the others it is wrong: it omits xhigh for grok-4.3,
+        // reports [xhigh, high] for GLM, whose ladder is none/high/max, and xhigh+medium for Qwen, Meta and ByteDance,
+        // which llmVndMiscEffort cannot express
         const orEfforts = modelIdUnaliased.startsWith('deepseek/') ? model.reasoning?.supported_efforts : undefined;
         const derived = _MISC_EFFORTS.filter(e => orEfforts?.includes(e));
         parameterSpecs.push({
@@ -439,9 +411,8 @@ export function openRouterModelToModelDescription(wireModel: object): ModelDescr
           enumValues: !derived.length ? ['none', 'high'] : ['none', ...derived],
         });
       }
-      // 0-day, mandatory: with no native def to inherit and no on/off to offer, the model shipped with NO reasoning
-      // control at all (x-ai/grok-4.7, z-ai/glm-5.3-flashx at their debut). OR accepts its own advertised ladder on
-      // these (probed on both), so offer it as the generic branch below does - the native def wins once indexed.
+      // 0-day, mandatory: no native row and no on/off would leave no reasoning control (x-ai/grok-4.7, z-ai/glm-5.3-flashx
+      // at their debut). OR accepts its own ladder on these (probed on both): offer it, as the generic branch does
       else if (interfaces.includes(LLM_IF_OAI_Reasoning) && model.reasoning?.mandatory && !parameterSpecs.some(p => p.paramId === 'llmVndMiscEffort' || p.paramId === 'llmVndOaiEffort')) {
         const orMandatoryLadder = _OAI_EFFORTS.filter(e => model.reasoning?.supported_efforts?.includes(e));
         if (orMandatoryLadder.length >= 2)
@@ -449,48 +420,41 @@ export function openRouterModelToModelDescription(wireModel: object): ModelDescr
       }
       break;
 
-    // [Mistral, 2026-11-05] OR lists Large 4 efforts as ['high','none'], but upstream 400s on 'none' ("supported values:
-    // [high, low, medium]"), which the generic fallback below would offer as Off: the native ladder (mistral.models.ts)
+    // Mistral Large 4: OR lists efforts ['high','none'], but upstream 400s on 'none' ("supported values: [high, low, medium]"),
+    // which the generic fallback below would offer as Off: the native ladder (mistral.models.ts)
     case modelIdUnaliased.startsWith('mistralai/mistral-large-4-0'):
       if (interfaces.includes(LLM_IF_OAI_Reasoning))
         parameterSpecs.push({ paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high'] });
       break;
 
     default:
-      // 0-day: generic reasoning models with no upstream-specific vendor mapping. OpenRouter's unified reasoning
-      // API (2025-11-11) translates whatever we send via the OAI-compatible branch in openai.chatCompletions.ts
-      // to `reasoning: { enabled, effort }`: 'none' -> enabled:false, any other level -> enabled:true + effort,
-      // unset ('Default') -> no field (model default).
-      // Guard: only when the model advertises reasoning AND no equivalent reasoning control is already present
-      // (so we never double up or override a vendor-specific one).
+      // 0-day: reasoning models of creators without a lookup. The adapter (openai.chatCompletions.ts) sends OpenRouter's
+      // `reasoning: { enabled, effort }`: 'none' -> enabled:false, a level -> enabled:true + effort, unset -> no field.
+      // Only where no reasoning control is present, so a creator's own is never doubled or overridden
       if (interfaces.includes(LLM_IF_OAI_Reasoning) && !parameterSpecs.some(p =>
         p.paramId === 'llmVndMiscEffort'
         || p.paramId === 'llmVndAntEffort' || p.paramId === 'llmVndAntThinkingBudget'
         || p.paramId === 'llmVndGemEffort' || p.paramId === 'llmVndGeminiThinkingBudget'
         || p.paramId === 'llmVndOaiEffort',
       )) {
-        // [OpenRouter, 2026-08-28] use OR's per-model `supported_efforts` where it exists: it is the only truth we
-        // have for these families (no native defs to inherit from), and the binary fallback was both lossy and
-        // sometimes wrong - it offered 'high' to models whose ladder excludes it (qwen3.8-27b is xhigh/medium/low,
-        // nemotron-3-super is medium/low only) and dropped the ladder entirely for the mandatory ones (Meta Muse,
-        // qwen3.8-max, stepfun/step-3.7-flash got NO control at all). llmVndOaiEffort, not llmVndMiscEffort: its
-        // registry spans minimal..max, so xhigh/medium/minimal survive instead of collapsing onto a single tier.
-        // 'none' rides along only when OR says reasoning is disableable (mandatory models 400 on it).
+        // OR's per-model `supported_efforts` where it exists: the only source for these families. On/off would offer
+        // 'high' to ladders without it (qwen3.8-27b: xhigh/medium/low, nemotron-3-super: medium/low) and nothing to the
+        // mandatory ones. llmVndOaiEffort spans minimal..max, so the ladder survives. 'none' only where reasoning is not
+        // mandatory (mandatory models 400 on it)
         const orLadder = _OAI_EFFORTS.filter(e => model.reasoning?.supported_efforts?.includes(e));
         if (orLadder.length >= 2)
           parameterSpecs.push({ paramId: 'llmVndOaiEffort', enumValues: model.reasoning?.mandatory ? orLadder : ['none', ...orLadder] });
         else if (!model.reasoning?.mandatory)
-          // no usable ladder: shared on/off/Default toggle. Skipped when reasoning is mandatory, where a binary
-          // on/off is meaningless - same rule as the xAI/Moonshot/Z.ai/DeepSeek branch above.
+          // no usable ladder: the shared on/off/Default toggle, not where reasoning is mandatory
           parameterSpecs.push({ paramId: 'llmVndMiscEffort', enumValues: ['none', 'high'] });
       }
       break;
   }
 
 
-  // ':free' tiers are thinner than their paid twin (glm-5.2:free has no tool endpoints, probed 2026-08-17): OR's
-  // per-endpoint `supported_parameters` wins over an Fn interface inherited from the native defs, in every vendor
-  // branch - the web tools below and the client's plugin fallback both read the merged interface
+  // ':free' tiers are thinner than their paid twin (glm-5.2:free has no tool endpoints): OR's per-endpoint
+  // `supported_parameters` wins over an Fn interface inherited from the native rows, in every vendor branch - the web
+  // tools below and the client's plugin fallback both read the merged interface
   if (model.supported_parameters && !model.supported_parameters.includes('tools')) {
     const fnIndex = interfaces.indexOf(LLM_IF_OAI_Fn);
     if (fnIndex !== -1) interfaces.splice(fnIndex, 1);
@@ -498,7 +462,7 @@ export function openRouterModelToModelDescription(wireModel: object): ModelDescr
 
   // 'none' 400s where OR marks reasoning mandatory (verified: grok-4.5, grok-4.20-multi-agent, grok-build-0.1),
   // and that holds in every vendor branch (gemini-3.5/3.6-flash, gpt-5.x-pro/-codex, claude-fable-5, ...), so
-  // the strip runs on the merged specs. Replace, don't mutate - specs may be shared with the native defs.
+  // the strip runs on the merged specs. Replace, don't mutate - specs may be shared with the native rows
   if (model.reasoning?.mandatory)
     parameterSpecs.forEach((spec, i) => {
       if ((spec.paramId === 'llmVndOaiEffort' || spec.paramId === 'llmVndMiscEffort') && spec.enumValues?.includes('none'))
@@ -521,10 +485,10 @@ export function openRouterModelToModelDescription(wireModel: object): ModelDescr
 
   // -- Hidden --
 
-  // hidden: hide by default older models, models not in known families, and routers (unknown model, price and
-  // capabilities until routed); match with startsWith for both orOldModelIDs and orModelFamilyOrder
+  // hidden: hide by default older models, gated models, models not in known families, and routers (unknown model, price
+  // and capabilities until routed); match with startsWith for both orOldModelIDs and orModelFamilyOrder
   const hidden = orOldModelIDs.some(prefix => modelIdUnaliased.startsWith(prefix))
-    || orOldExactModelIDs.some(oldId => modelIdUnaliased === oldId)
+    || orGatedModelRe.test(modelIdUnaliased)
     || !orModelFamilyOrder.some(prefix => modelIdUnaliased.startsWith(prefix))
     || isPostRoutingPrice
     || !!model.expiration_date; // deprecated upstream, with a removal date
@@ -532,24 +496,19 @@ export function openRouterModelToModelDescription(wireModel: object): ModelDescr
 
   // -- pubDate fallback --
 
-  // When no editorial vendor pubDate was inherited (generic / 0-day / unmapped OR models), derive a
-  // day-precision pubDate from OpenRouter's 'created' (catalog/release timestamp) so the "new" badge and
-  // newest-model surfaces light up for OR models too. An inherited vendor pubDate always wins (more
-  // authoritative than OR's index date), and stale models fall outside the recency window automatically.
+  // no inherited pubDate: OpenRouter's `created`, its index date, at day precision. The creator's pubDate always wins
   if (pubDate === undefined && model.created)
     pubDate = formatPubDate(model.created);
 
 
   return fromManualMapping([], model.id, model?.created, undefined, {
     idPrefix: model.id,
-    // latest: ...
     label,
     ...(pubDate !== undefined && { pubDate }),
     description: model.description?.length > 280 ? model.description.slice(0, 277) + '...' : model.description,
     contextWindow,
     maxCompletionTokens,
     interfaces,
-    // benchmark: ...
     ...(chatPrice !== undefined && { chatPrice }),
     hidden,
     parameterSpecs,
@@ -633,20 +592,13 @@ export function openRouterListingToModelDescriptions(listing: OpenRouterListing)
 
 
 /**
- * Inject model variants for OpenRouter models.
- *
- * Unlike other providers that use the centralized createVariantInjector() from llm.server.variants.ts,
- * OpenRouter uses dynamic variant creation based on model properties (vendor prefix, interfaces).
- * This is because OpenRouter aggregates models from multiple vendors and needs provider-specific logic.
- *
- * For static variant maps, prefer using createVariantInjector() or createMultiVariantInjector().
+ * Variants by model properties (creator prefix, interfaces), not by a static map as createVariantInjector() in
+ * llm.server.variants.ts: OpenRouter mixes creators. Claude models with a thinking budget get a thinking variant and a base.
  */
 export function openRouterInjectVariants(models: ModelDescriptionSchema[], model: ModelDescriptionSchema): ModelDescriptionSchema[] {
 
-  // OR->Anthropic: inject non-thinking variants
   if (model.id.includes('anthropic/') && model.interfaces.includes(LLM_IF_OAI_Reasoning) && model.parameterSpecs?.some(p => p.paramId === 'llmVndAntThinkingBudget')) {
 
-    // remove the
     const isAdaptive = !!model.parameterSpecs?.find(p => p.paramId === 'llmVndAntThinkingBudget' && p.initialValue === -1);
     const thinkingVariant: ModelDescriptionSchema = {
       ...model,
@@ -656,11 +608,10 @@ export function openRouterInjectVariants(models: ModelDescriptionSchema[], model
     };
     models.push(thinkingVariant);
 
-    // base model: remove reasoning interface and thinking budget param (no 🧠 icon)
+    // base model: no reasoning interface (no brain icon), and no thinking budget param at all, rather than one at null
     const nonThinkingModel: ModelDescriptionSchema = {
       ...model,
       interfaces: model.interfaces.filter(i => i !== LLM_IF_OAI_Reasoning),
-      // NOTE: the following line removes the thinking budget param entirely, instead of keeping it with initialValue: null
       parameterSpecs: model.parameterSpecs?.filter(p => p.paramId !== 'llmVndAntThinkingBudget'),
     };
     models.push(nonThinkingModel);
@@ -668,27 +619,6 @@ export function openRouterInjectVariants(models: ModelDescriptionSchema[], model
     return models;
   }
 
-  // default
   models.push(model);
   return models;
 }
-
-/*
-export function openRouterStatTokenizers(openRouterModels: any[]): void {
-  // parse all
-  const tokenizersMap: Record<string, string[]> = {};
-  for (const model of openRouterModels) {
-    const { data, error } = wireOpenrouterModelsListOutputSchema.safeParse(model);
-    if (error) continue;
-    const tokenizer = data.architecture?.tokenizer || 'unknown';
-    if (!tokenizersMap[tokenizer])
-      tokenizersMap[tokenizer] = [];
-    tokenizersMap[tokenizer].push(data.id);
-  }
-  console.log('\n=== Tokenizer Statistics ===');
-  Object.entries(tokenizersMap)
-    .sort(([, modelsA], [, modelsB]) => modelsB.length - modelsA.length)
-    .forEach(([tokenizer, models]) => {
-      console.log(`${tokenizer}: ${models.length} models`);
-    });
-}*/

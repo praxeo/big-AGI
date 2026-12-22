@@ -433,9 +433,10 @@ export function prettyTokenStopReason(reason: DMessageGenerator['tokenStopReason
 
 
 const oaiORegex = /gpt-[3-9](?:o|\.\d+)?(?:-|$)|gpt-audio|o[1345]-|osb-|chatgpt-[45]o?|gpt-5-chat|computer-use-/;
+const bedrockRegionRegex = /^(?:apac|au|ca|eu|global|in|jp|us|us-gov)\.(?=[a-z\d]+\.)/; // 'us.' of an inference profile, before the provider
 const geminiRegex = /gemini-|gemma-|learnlm-|deep-research-|antigravity-|nano-banana-/;
 // families that many hosts serve, matched on the name after the host's path; 'muse-' without a path has its own rule
-const openFamilyRegex = /^(?:deepseek-(?:v[4-9]|flash)|glm-|hy\d|inkling|k\d|kimi-|laguna-|minimax-|muse-|(?:nvidia-)?nemotron-|qwen|step-\d|codestral|devstral-|magistral-|ministral-|mistral-(?!large)|voxtral-|sonar$)/i;
+const openFamilyRegex = /^(?:deepseek-(?:v[4-9]|flash)|glm-|hy\d|inkling|k\d|kimi-|laguna-|ling-\d|macaron-|mimo-|minimax-|muse-|(?:nvidia-)?nemotron-|qwen|step-\d|codestral|devstral-|magistral-|ministral-|mistral-(?!large)|voxtral-|sonar$)/i;
 
 
 /** Pretty name for a chat model ID - VERY HARDCODED - shall use the Avatar Label-style code instead */
@@ -452,6 +453,11 @@ export function prettyShortChatModelName(model: string | undefined): string {
     // we decide to not show the variantm, since the model will be overwritten by the real returned model anyways, and so we skip it for this first second..
     // + (' ' + variant.split('-').map(s => s.charAt(0).toUpperCase() + s.slice(1)).join(' '));
   }
+
+  // [OpenRouter] ':free' and ':tee' (confidential computing) twins of 'creator/model' - the families below do not match with a suffix
+  const openRouterTwin = model.match(/^(.+\/.+):(free|tee)$/);
+  if (openRouterTwin)
+    return `${prettyShortChatModelName(openRouterTwin[1])} ${openRouterTwin[2] === 'tee' ? '(TEE)' : '(free)'}`;
 
   // [Gemini / Google] short-circuit canonical 'models/' prefix before OpenAI regex, to avoid substring collisions (e.g. '-computer-use-' in 'models/gemini-2.5-computer-use-...')
   if (model.startsWith('models/'))
@@ -500,9 +506,13 @@ export function prettyShortChatModelName(model: string | undefined): string {
   // [LocalAI?]
   if (model.endsWith('.bin')) return model.slice(0, -4);
   // [Open-weight families] on their own vendor and on every host; ':' is Ollama's, below
-  const hostedName = model.slice(model.lastIndexOf('/') + 1).replace(/^(?:alibaba-|zai-|(?:moonshotai|qwen|zai)\.)/, '');
+  const hostedName = model.slice(model.lastIndexOf('/') + 1)
+    .replace(bedrockRegionRegex, '')
+    .replace(/^(?:alibaba-|zai-|(?:moonshotai|qwen|zai)\.)/, '');
   if (openFamilyRegex.test(hostedName) && !model.includes(':') && !model.startsWith('muse-'))
     return _prettyOpenFamilyModelName(hostedName);
+  // [Amazon] 'global.amazon.ergo-1.0'
+  if (hostedName.startsWith('amazon.ergo-')) return hostedName.replace('amazon.ergo-', 'Ergo ');
   // [Anthropic]
   const prettyAnthropic = _prettyAnthropicModelName(model);
   if (prettyAnthropic) return prettyAnthropic;
@@ -543,6 +553,8 @@ export function prettyShortChatModelName(model: string | undefined): string {
   if (model.includes('grok-')) {
     if (['grok-code', 'grok-build', 'grok-4', 'grok-3', 'grok-2'].some(m => model.includes(m))) {
       return model
+        .replace(bedrockRegionRegex, '')
+        .replace(/^xai\./, '')
         .replace('xai-', '')
         .replace('-beta', '')
         .replace('-non-reasoning', '')
@@ -560,12 +572,13 @@ export function prettyShortChatModelName(model: string | undefined): string {
       .replace(/(\d+)b\b/i, '$1B'); // '120b' -> '120B'
   }
   // [Cohere] Command / Aya / North families - guarded on Cohere-exclusive shapes (command-a/-r, not bare 'command-'
-  // which is a generic word; c4ai/aya/north-mini/tiny-aya are Cohere-only) + the 'cohere/' aggregator form.
-  if (model.startsWith('command-a') || model.startsWith('command-r') || model.startsWith('c4ai-') || model.startsWith('north-mini') || model.startsWith('tiny-aya') || model.startsWith('cohere/') || model.startsWith('cohere-')) {
+  // which is a generic word; c4ai/aya/north-mini/north-small-translate/tiny-aya are Cohere-only) + the 'cohere/' aggregator form.
+  if (model.startsWith('command-a') || model.startsWith('command-r') || model.startsWith('c4ai-') || model.startsWith('north-mini') || model.startsWith('north-small-translate') || model.startsWith('tiny-aya') || model.startsWith('cohere/') || model.startsWith('cohere-')) {
     return model
       .replace(/^cohere[/-]/, '')                // strip aggregator prefix (e.g. openrouter 'cohere/...')
       .replace(/-\d{2}-20\d{2}$/, '')            // strip -MM-YYYY snapshot date (e.g. -05-2026)
       .replace(/north-mini-code-1[.-]0/, 'North Mini Code')
+      .replace(/north-small-translate-1[.-]0/, 'North Small Translate')
       .replace('c4ai-', '')                      // Aya research prefix
       .replace('command-r-plus', 'Command R+')
       .replace('command-r7b', 'Command R7B')
@@ -601,10 +614,11 @@ export function prettyShortChatModelName(model: string | undefined): string {
 
 /** 'qwen3.8-27b' -> 'Qwen3.8 27B', 'kimi-k3p1-pro' -> 'Kimi K3.1 Pro', 'nemotron-3-ultra-550b-a55b' -> 'Nemotron 3 Ultra 550B' */
 function _prettyOpenFamilyModelName(name: string): string {
-  const brands: Record<string, string> = { airx: 'AirX', deepseek: 'DeepSeek', flashx: 'FlashX', glm: 'GLM', minimax: 'MiniMax', ocr: 'OCR', vl: 'VL', xs: 'XS' };
+  const brands: Record<string, string> = { airx: 'AirX', deepseek: 'DeepSeek', flashx: 'FlashX', glm: 'GLM', mimo: 'MiMo', minimax: 'MiniMax', ocr: 'OCR', vl: 'VL', xs: 'XS' };
   return name
     .replace(/(\d)p(\d)/g, '$1.$2') // Fireworks writes 3.1 as 3p1
-    .replace(/(^|-)(v?\d)-(\d)(?=-|$)/, '$1$2.$3') // Mistral writes 5.3 as 5-3
+    .replace(/(^|-)(v?\d)-0(?=-|$)/, '$1$2') // Mistral writes 5 as 5-0
+    .replace(/(^|-)(v?\d)-(\d)(?=-|$)/, '$1$2.$3') // and 5.3 as 5-3
     .replace(/^nvidia-/i, '')
     .replace(/^k(?=\d)/i, 'kimi-k')
     .replace(/-a\d+b(?=-|$)/i, '') // active parameters, next to the total
@@ -647,6 +661,7 @@ function _prettyGeminiModelName(cutModel: string): string {
     .replace('deep research', 'Deep Research')
     .replace('antigravity', 'Antigravity')
     .replace('nano banana', 'Nano Banana')
+    .replace('omni', 'Omni')
     // size/price variants
     .replace('pro', 'Pro')
     .replace('flash', 'Flash')
@@ -655,6 +670,7 @@ function _prettyGeminiModelName(cutModel: string): string {
     .replace('argon', 'Argon') // Gemini 4 tier name
     .replace('carbon', 'Carbon')
     .replace('hydrogen', 'Hydrogen')
+    .replace('helium', 'Helium')
     .replace('neon', 'Neon')
     .replace(/(\d)b\b/g, '$1B') // size token: '31b' -> '31B' (e.g. Gemma 4 31B)
     // feature variants
